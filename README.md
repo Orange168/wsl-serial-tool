@@ -20,7 +20,7 @@ A simple and fast serial communication tool for WSL (Windows Subsystem for Linux
 
 ```bash
 # Clone and install globally
-git clone https://github.com/YOUR_USERNAME/wsl-serial-tool.git
+git clone https://github.com/Orange168/wsl-serial-tool
 cd wsl-serial-tool
 chmod +x install.sh && ./install.sh
 ```
