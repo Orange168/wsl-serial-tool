@@ -12,17 +12,57 @@ A simple and fast serial communication tool for WSL (Windows Subsystem for Linux
 
 ## Requirements
 
-- WSL 2 (Windows Subsystem for Linux)
-- Python 3.6+
-- PowerShell (Windows PATH)
+### System Requirements
+- **WSL 2** (Windows Subsystem for Linux)
+- **Python 3.7+** (Required - Python 3.6 not supported)
+- **PowerShell** (automatically configured during installation)
+
+### Python Version Check
+
+Check your Python version:
+```bash
+python3 --version
+```
+
+**If Python < 3.7:** You need to upgrade Python first (see below).
 
 ## Installation
 
+### Standard Installation (Python 3.7+)
+
 ```bash
-# Clone and install globally
-git clone https://github.com/Orange168/wsl-serial-tool
+# Clone the repository
+git clone https://github.com/YOUR_USERNAME/wsl-serial-tool.git
 cd wsl-serial-tool
+
+# Install globally
 chmod +x install.sh && ./install.sh
+```
+
+The installation script will:
+- ✅ Check WSL environment
+- ✅ Verify Python version
+- ✅ Configure PowerShell path automatically
+- ✅ Install the tool globally
+- ✅ Create convenient aliases
+
+### Python Version Upgrade (Python 3.6 users)
+
+If you have Python 3.6, run this script first:
+
+```bash
+sudo ./setup_python_env.sh
+```
+
+This script will:
+- Install Python 3.8 alongside your existing Python 3.6
+- Use Chinese mirrors (Aliyun) for faster download
+- Not affect your current Python 3.6 environment
+- Configure the tool to use Python 3.8
+
+After upgrading, run the installation script:
+```bash
+./install.sh
 ```
 
 ## Quick Start
@@ -69,13 +109,46 @@ wsl-serial -c "logcat -d | tail -10"
 
 ## Troubleshooting
 
+### Python Version Errors
+
+**Error: `__init__() got an unexpected keyword argument 'capture_output'`**
+
+This means you're using Python 3.6, which is not supported. Solution:
+```bash
+sudo ./setup_python_env.sh
+```
+
+**Error: `__init__() got an unexpected keyword argument 'text'`**
+
+Same issue - Python version too old. Run the upgrade script above.
+
+### PowerShell Errors
+
+**Error: `No such file or directory: 'powershell.exe'`**
+
+The installation script should handle this automatically. If not:
+1. Re-run the installation: `./install.sh`
+2. Or manually add to `~/.bashrc`:
+   ```bash
+   export PATH="$PATH:/mnt/c/Windows/System32/WindowsPowerShell/v1.0"
+   ```
+3. Then: `source ~/.bashrc`
+
+### Serial Port Issues
+
 **No ports detected?**
 - Check Device Manager (Win+R → `devmgmt.msc`)
 - Ensure device is connected
+- Verify the port appears in Device Manager
 
 **Connection failed?**
-- Verify COM port number
-- Check baud rate (1500000 for Android, 115200 for others)
+- Verify COM port number: `serial -d`
+- Check baud rate (1500000 for Android, 115200 for embedded systems)
+- Close other programs using the serial port
+
+**Permission denied?**
+- Run as administrator in Windows
+- Or check device permissions
 
 ## License
 
