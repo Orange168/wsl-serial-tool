@@ -654,19 +654,39 @@ try {{
         print("⚡ Optimized for fast response (ls, ps, etc.)")
         print("-" * 55)
         
+        consecutive_empty = 0
         while True:
             try:
                 user_input = input(f"{self.port}> ").strip()
-                
+
                 if user_input.lower() in ['quit', 'exit', 'q']:
                     break
                 elif user_input.lower() == 'help':
                     self._show_help()
                 elif user_input.lower() == 'uboot':
                     self._show_uboot_help()
+                elif user_input.lower() == 'reconnect':
+                    print("🔄 restarting resident session...")
+                    self.stop_session()
+                    self.is_connected = True
+                    if self.start_session():
+                        print("✅ resident session active")
+                        consecutive_empty = 0
+                    else:
+                        print("⚠️ session start failed (one-shot fallback)")
                 elif user_input:
                     result = self.execute_command(user_input)
-                    print(result)
+                    if result is None or not str(result).strip():
+                        consecutive_empty += 1
+                        print("⚠️ (无响应 — 设备 shell 未应答;重启板子或输入 reconnect)")
+                        if consecutive_empty >= 3 and not self._session_alive():
+                            print("🔄 session dead, restarting...")
+                            self.stop_session()
+                            self.start_session()
+                            consecutive_empty = 0
+                    else:
+                        consecutive_empty = 0
+                        print(result)
                     
             except KeyboardInterrupt:
                 print("\n👋 Goodbye!")
