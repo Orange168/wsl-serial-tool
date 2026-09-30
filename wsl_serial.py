@@ -699,7 +699,9 @@ try {{
                         print("⚠️ session start failed (one-shot fallback)")
                 elif user_input:
                     result = self.execute_command(user_input)
-                    if result is None or not str(result).strip():
+                    # empty output is legitimate (e.g. 'cd' prints nothing):
+                    # only warn on real failures, not on empty-but-successful
+                    if result is None or str(result).startswith('Error'):
                         consecutive_empty += 1
                         print("⚠️ (无响应 — 设备 shell 未应答;重启板子或输入 reconnect)")
                         if consecutive_empty >= 3 and not self._session_alive():
@@ -709,7 +711,10 @@ try {{
                             consecutive_empty = 0
                     else:
                         consecutive_empty = 0
-                        print(result)
+                        if str(result).strip():
+                            print(result)
+                        else:
+                            print("(ok, no output)")
                     
             except KeyboardInterrupt:
                 print("\n👋 Goodbye!")
