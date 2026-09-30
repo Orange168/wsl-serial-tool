@@ -31,6 +31,11 @@ import base64
 import socket
 import signal
 import threading
+try:
+    import readline
+    READLINE = True
+except ImportError:
+    READLINE = False
 import tempfile
 import shutil
 import configparser
@@ -60,6 +65,8 @@ class WSLSerial:
         self._q = None
         self._cmd_seq = 0
         self.quiet = False
+        self._completion_cache_key = None
+        self._completion_cache = []
         
         # Setup encoding
         os.environ.update({
@@ -666,12 +673,58 @@ try {{
                                 'ok': True})
         return outputs
     
+    _BUILTIN_CMDS = ['help', 'uboot', 'reconnect', 'quit', 'exit', 'q',
+                     'ls ', 'ps -A', 'pwd', 'date', 'uptime', 'df -h',
+                     'free', 'dmesg ', 'logcat ', 'getprop ', 'cat ',
+                     'cd ', 'echo ', 'head ', 'tail ', 'grep ', 'mount']
+
+    def _complete(self, text, state):
+        """readline completer: builtin commands + device-side path completion.
+        Device path queries are cached per line: first Tab issues the serial
+        query (may take ~0.5s), subsequent Tabs reuse the cached result."""
+        line = readline.get_line_buffer()
+        results = []
+        if state == 0:
+            m = re.match(r'^\s*(cd|cat|ls|head|tail|grep|more|md5sum|chmod|rm|cp|mv)\s+(.*)$', line)
+            if m and m.group(2):
+                frag = m.group(2)
+                if self._completion_cache_key != line:
+                    self._completion_cache_key = line
+                    self._completion_cache = []
+                    try:
+                        glob_cmd = f'ls -1dp {frag}* 2>/dev/null | head -20'
+                        out = self.execute_command(glob_cmd)
+                        if out and not out.startswith('Error'):
+                            cands = [l.strip() for l in out.split('\n') if l.strip()]
+                            self._completion_cache = [
+                                c for c in cands
+                                if c.startswith(frag.rsplit('/', 1)[0] or '/')]
+                    except Exception:
+                        self._completion_cache = []
+                results = self._completion_cache
+            if not results:
+                results = [c for c in self._BUILTIN_CMDS
+                           if c.startswith(text)] if text else list(self._BUILTIN_CMDS)
+        try:
+            return results[state]
+        except IndexError:
+            return None
+
     def interactive_mode(self):
-        """Optimized interactive command mode"""
+        """Optimized interactive command mode with Tab completion"""
         if not self.is_connected:
             print("❌ Not connected to device")
             return
-        
+
+        if READLINE:
+            readline.set_completer(self._complete)
+            # complete on everything including '/' and '-' (path chars)
+            readline.set_completer_delims(' \t\n')
+            readline.parse_and_bind('tab: complete')
+            print("⌨️  Tab completion enabled (commands + device paths)")
+        else:
+            print("⚠️ readline not available, completion disabled")
+
         print(f"🎮 Interactive mode on {self.port} @ {self.baudrate}")
         print("Type 'quit' to exit, 'help' for commands, 'uboot' for U-Boot commands")
         print("⚡ Optimized for fast response (ls, ps, etc.)")
