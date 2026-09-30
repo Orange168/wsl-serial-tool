@@ -181,7 +181,7 @@ try {{
                 universal_newlines=True,
                 encoding='utf-8',
                 errors='replace',
-                timeout=8
+                timeout=20  # PS cold start can take 10s+ on a loaded Windows host
             )
 
             out = (result.stdout or '').strip()
@@ -383,7 +383,12 @@ while ($true) {
                 $response += $port.ReadExisting()
                 $hasData = $true
                 $emptyReads = 0
-                if ($response.Contains($marker)) { break }
+                # break only when the marker appears at the START of a line
+                # (= the marker OUTPUT line). The echoed command
+                # 'echo __WSLRES_N__' also contains the marker, and breaking
+                # on that echo truncates the response before the real output
+                # arrives (root cause of intermittent empty responses).
+                if ([regex]::IsMatch($response, "(?m)^" + [regex]::Escape($marker))) { break }
             } else {
                 if ($hasData) {
                     $emptyReads++
@@ -424,7 +429,7 @@ try { $port.Close() } catch {}
         threading.Thread(target=lambda: [q.put(l) for l in proc.stdout],
                          daemon=True).start()
         try:
-            banner = q.get(timeout=8)
+            banner = q.get(timeout=30)  # PS cold start can exceed 8s on loaded hosts
         except Exception:
             proc.kill()
             if not self.quiet: print("⚠️ Resident session no banner (fallback to one-shot)")
@@ -444,7 +449,7 @@ try { $port.Close() } catch {}
     def _session_alive(self) -> bool:
         return getattr(self, '_proc', None) is not None and self._proc.poll() is None
 
-    def _session_execute(self, command: str, timeout: float = 6.0):
+    def _session_execute(self, command: str, timeout: float = 10.0):
         """Send one command over the resident session. Returns (raw_response,
         marker) or None if the session is dead/unusable (caller may fall back)."""
         if not self._session_alive() or self._q is None or self._proc is None:
@@ -462,6 +467,16 @@ try { $port.Close() } catch {}
             try:
                 resp = base64.b64decode(line[2:]).decode('utf-8', errors='replace')
                 if resp.strip() == '':
+                    # drain any stale lines from previous commands before
+                    # retrying, so a late response can't be misattributed
+                    stale = []
+                    try:
+                        while True:
+                            stale.append(self._q.get_nowait())
+                    except Exception:
+                        pass
+                    if stale and not self.quiet:
+                        print(f"⚠️ drained {len(stale)} stale line(s)")
                     time.sleep(0.3)
                     self._cmd_seq += 1
                     marker = f"__WSLRES_{self._cmd_seq}__"
@@ -578,6 +593,14 @@ try {{
             stripped = ln.strip()
             if marker and (marker in ln or '__WSLRES' in ln
                            or stripped.startswith('__WSLR')):
+                continue
+            # truncated marker fragments (serial fragmentation cuts
+            # '__WSLRES_<seq>__' anywhere; e.g. 'ES_51__', '__WSLR', 'RES_5')
+            if re.fullmatch(r'[WSLRES\d_]+', stripped) and \
+               re.search(r'(WSLRES|WSLR|RES_|ES_|S_\d|\d__|_$)', stripped):
+                continue
+            # truncated prompt fragments
+            if stripped in ('conso', 'cons', 'con', 'console', 'console:', 'console:/'):
                 continue
             # truncated prompt fragment like 'conso' / 'console:/' alone
             if stripped and 'console:/'.startswith(stripped) and len(stripped) < 10:
@@ -757,7 +780,7 @@ try {{
 # Unix socket with a tiny JSON-line protocol.
 
 SOCKET_PATH = os.path.expanduser("~/.wsl-serial/wsl-serial.sock")
-SERVER_START_TIMEOUT = 15.0
+SERVER_START_TIMEOUT = 45.0  # PS cold start on a loaded host can take 10s+ each
 
 
 def _socket_alive(path: str = None) -> bool:
@@ -818,6 +841,8 @@ def run_server():
     """Server main loop: hold the serial session, serve client requests."""
     tool = WSLSerial()
     tool.quiet = True
+    serial_lock = threading.Lock()  # one request at a time: the resident
+    # session is a single stdin/stdout pipe, concurrent writers interleave
     print(f"🖥️  wsl-serial server starting, socket={SOCKET_PATH}", flush=True)
     if not tool.connect():
         print("❌ server: cannot connect to serial device", flush=True)
@@ -866,13 +891,24 @@ def run_server():
                             {'command': '__WSLSERVER_STOP__', 'ok': True,
                              'output': 'stopping'}]}) + '\n').encode('utf-8'))
                         conn.close()
-                        # exit main loop cleanly
-                        os.kill(os.getpid(), signal.SIGINT)
-                        return
+                        # deterministic shutdown: clean up serial + socket,
+                        # then hard-exit (SIGINT from a worker thread is not
+                        # reliably delivered to the accept() loop)
+                        try:
+                            tool.stop_session()
+                        except Exception:
+                            pass
+                        try:
+                            os.unlink(SOCKET_PATH)
+                        except Exception:
+                            pass
+                        print("🛑 server stopped by request", flush=True)
+                        os._exit(0)
                     timeout = req.get('timeout', 60)
-                    results = tool.execute_batch(commands,
-                                                 per_cmd_timeout=timeout,
-                                                 fail_fast=False)
+                    with serial_lock:
+                        results = tool.execute_batch(commands,
+                                                     per_cmd_timeout=timeout,
+                                                     fail_fast=False)
                     conn.sendall((json.dumps({'results': results}) + '\n')
                                  .encode('utf-8'))
                 except Exception as e:
@@ -933,7 +969,8 @@ Configuration:
     parser.add_argument('-f', '--batch-file', help='Batch mode: execute commands from file (one per line) in a single connection')
     parser.add_argument('--batch-json', action='store_true', help='With -f: output results as JSON')
     parser.add_argument('-q', '--quiet', action='store_true', help='Suppress banner/progress output (useful with --batch-json)')
-    parser.add_argument('--server', action='store_true', help='Start the serial server daemon (holds the COM port; clients connect via Unix socket)')
+    parser.add_argument('--server', action='store_true', help='Run the serial server in the FOREGROUND (debugging)')
+    parser.add_argument('--server-start', action='store_true', help='Start the serial server as a background daemon (returns once ready)')
     parser.add_argument('--no-server', action='store_true', help='Do not use/connect the server; run inline (legacy mode)')
     parser.add_argument('--server-status', action='store_true', help='Check whether the serial server is running')
     parser.add_argument('--server-stop', action='store_true', help='Stop the running serial server')
@@ -956,6 +993,18 @@ Configuration:
         # ---- server lifecycle commands ----
         if args.server:
             return run_server()
+        if getattr(args, 'server_start', False):
+            # background daemon: detach and wait until socket is ready
+            if _socket_alive():
+                print("✅ server already running "
+                      f"({SOCKET_PATH})")
+                return 0
+            ok = _spawn_server()
+            print("✅ server started (background)"
+                  if ok else
+                  "❌ server failed to start within "
+                  f"{SERVER_START_TIMEOUT}s (device connected?)")
+            return 0 if ok else 1
         if args.server_status:
             alive = _socket_alive()
             print(f"serial server: {'🟢 running' if alive else '🔴 not running'}"
@@ -1048,7 +1097,8 @@ Configuration:
                     return 1
                 for r in results:
                     status = '✅' if r['ok'] else '❌'
-                    print(f"\n{status} $ {r['command']}")
+                    if not args.quiet:
+                        print(f"\n{status} $ {r['command']}")
                     print(r['output'])
                 return 0 if all(r['ok'] for r in results) else 1
             if len(args.command) == 1:
@@ -1062,7 +1112,8 @@ Configuration:
                                               fail_fast=not args.no_fail_fast)
                 for r in results:
                     status = '✅' if r['ok'] else '❌'
-                    print(f"\n{status} $ {r['command']}")
+                    if not args.quiet:
+                        print(f"\n{status} $ {r['command']}")
                     print(r['output'])
                 if not all(r['ok'] for r in results):
                     return 1
