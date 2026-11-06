@@ -40,12 +40,46 @@ import tempfile
 import shutil
 import configparser
 import argparse
+import queue as _queue
 from typing import List, Dict, Optional
+
+
+# ---- tunables (env overrides are handy for tests / CI) ----
+POWERSHELL = os.environ.get(
+    'WSL_SERIAL_POWERSHELL',
+    '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe')
+PING_INTERVAL = float(os.environ.get('WSL_SERIAL_PING_INTERVAL', '5'))
+RECONNECT_BACKOFF = float(os.environ.get('WSL_SERIAL_RECONNECT_BACKOFF', '2'))
+# how long a client request may wait for an in-flight auto-reconnect before
+# returning a clear "still disconnected" error
+REQUEST_RECONNECT_WAIT = float(
+    os.environ.get('WSL_SERIAL_REQUEST_RECONNECT_WAIT', '15'))
+
+
+def _state_dir() -> str:
+    return os.path.expanduser('~/.wsl-serial')
+
+
+def _server_log_path() -> str:
+    return os.path.join(_state_dir(), 'server.log')
+
+
+def _server_status_path() -> str:
+    return os.path.join(_state_dir(), 'server.status.json')
+
+
+def _configured_port() -> str:
+    try:
+        cp = configparser.ConfigParser()
+        cp.read(os.path.join(_state_dir(), 'config.ini'))
+        return cp.get('DEFAULT', 'port', fallback='COMx')
+    except Exception:
+        return 'COMx'
 
 
 class WSLSerial:
     """WSL Serial Communication Tool - Final Optimized Version"""
-    
+
     def __init__(self, config_file=None):
         """Initialize with configuration"""
         if config_file is None:
@@ -67,14 +101,24 @@ class WSLSerial:
         self.quiet = False
         self._completion_cache_key = None
         self._completion_cache = []
-        
+        # connection state machine: disconnected | connecting | connected |
+        # reconnecting. serial_state is what clients/health checks report.
+        self.serial_state = 'disconnected'
+        self.last_error = None
+        self.connected_at = None
+        self.reconnect_attempts = 0
+        self.reconnect_count = 0
+        self.last_reconnect_at = None
+        self._ever_connected = False
+        self._last_open_error = None
+
         # Setup encoding
         os.environ.update({
             'PYTHONIOENCODING': 'utf-8',
             'LANG': 'en_US.UTF-8',
             'LC_ALL': 'en_US.UTF-8'
         })
-    
+
     def _load_config(self) -> configparser.ConfigParser:
         """Load configuration file"""
         config = configparser.ConfigParser()
@@ -93,11 +137,11 @@ class WSLSerial:
                 f.write("# Edit this file to change default settings\n\n")
                 config.write(f)
         return config
-    
+
     def detect_ports(self) -> List[Dict[str, str]]:
         """Detect available COM ports using optimized method"""
         print("🔍 Detecting COM ports...")
-        
+
         try:
             # Fast detection using .NET SerialPort
             ps_cmd = '''
@@ -113,9 +157,10 @@ if ($result.Count -gt 0) {
     "[]"
 }
             '''.strip()
-            
+
             result = subprocess.run(
-                ['/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe', '-Command', ps_cmd],
+                [POWERSHELL, '-Command', ps_cmd],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 universal_newlines=True,
@@ -123,17 +168,17 @@ if ($result.Count -gt 0) {
                 errors='replace',
                 timeout=8  # Reduced timeout
             )
-            
+
             if result.returncode == 0 and result.stdout.strip():
                 output = result.stdout.strip()
                 if output.startswith('\ufeff'):
                     output = output[1:]
-                
+
                 try:
                     ports_data = json.loads(output)
                     if isinstance(ports_data, dict):
                         ports_data = [ports_data]
-                    
+
                     ports = []
                     for port_info in ports_data:
                         if isinstance(port_info, dict) and 'Port' in port_info:
@@ -142,20 +187,20 @@ if ($result.Count -gt 0) {
                                 'description': port_info.get('Description', 'Serial Port'),
                                 'method': port_info.get('Method', 'Unknown')
                             })
-                    
+
                     if ports:
                         print(f"✅ Found {len(ports)} COM port(s)")
                         return ports
-                        
+
                 except json.JSONDecodeError:
                     pass
-                        
+
         except Exception as e:
             print(f"❌ Detection error: {e}")
-        
+
         print("❌ No COM ports detected")
         return []
-    
+
     def test_connection(self, port: str, baudrate: int) -> str:
         """Test if the port can be opened. Returns one of:
         'SUCCESS' | 'PORT_BUSY' | 'PORT_NOT_FOUND' | 'TIMEOUT' | other error text."""
@@ -182,7 +227,8 @@ try {{
             '''.strip()
 
             result = subprocess.run(
-                ['/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe', '-Command', ps_script],
+                [POWERSHELL, '-Command', ps_script],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 universal_newlines=True,
@@ -237,28 +283,63 @@ try {{
         print(f"✅ 已更新配置 {self.config_file}: port={chosen}")
         return chosen
 
+    @staticmethod
+    def _human_error(status: str) -> str:
+        """Turn a test_connection()/PowerShell open error into a clear message."""
+        low = (status or '').lower()
+        if status == 'PORT_BUSY':
+            return '端口被占用或没有访问权限（另一个程序/残留进程正持有该串口）'
+        if status == 'PORT_NOT_FOUND':
+            return '端口不存在（设备未接入、已拔出或端口号配置错误）'
+        if status == 'TIMEOUT':
+            return 'PowerShell 响应超时（Windows 侧繁忙或 WSL 互操作异常）'
+        if 'denied' in low or 'in use' in low or 'busy' in low or \
+                '拒绝访问' in status or '占用' in status:
+            return f'端口被占用或没有访问权限: {status}'
+        if 'does not exist' in low or 'not exist' in low or \
+                '不存在' in status or '找不到' in status:
+            return f'端口不存在（设备未接入或已拔出）: {status}'
+        return status or '未知错误'
+
     def connect(self, port: str = None, baudrate: int = None) -> bool:
         """Connect to device. On failure, explains WHY (port busy vs port
         config wrong) and offers interactive port re-selection."""
         port = port or self.config.get('DEFAULT', 'port')
         baudrate = baudrate or self.config.getint('DEFAULT', 'baudrate')
+        self.port = port
+        self.baudrate = baudrate
+        self.serial_state = 'connecting'
 
         if not self.quiet: print(f"🔌 Connecting to {port} @ {baudrate}...")
 
         status = self.test_connection(port, baudrate)
         if status == 'SUCCESS':
-            self.port = port
-            self.baudrate = baudrate
             self.is_connected = True
-            if not self.quiet: print("✅ Connected successfully")
-            # start resident session (on failure warns and falls back to one-shot)
-            self.start_session()
+            session_ok = self.start_session()
+            self.serial_state = 'connected'
+            self.connected_at = time.time()
+            self.reconnect_attempts = 0
+            if session_ok:
+                self.last_error = None
+                if not self.quiet: print("✅ Connected successfully")
+            else:
+                # one-shot fallback still works, but make the degraded state
+                # visible instead of silently pretending everything is fine
+                self.last_error = self._last_open_error
+                if not self.quiet:
+                    print(f"⚠️ 常驻会话未启动: {self._last_open_error}")
+                    print("   已回退到逐条命令模式（连接仍可用，但响应会变慢）")
+                    print("✅ Connected successfully (one-shot mode)")
             return True
 
         # explain the failure mode
+        self.is_connected = False
+        self.serial_state = 'disconnected'
+        self.last_error = self._human_error(status)
         if status == 'PORT_BUSY':
             print(f"❌ {port} 被占用 —— 可能有残留进程持有串口（wsl-serial/python/putty）。")
-            print("   排查: powershell.exe \"Get-Process | ? {$_.Name -match 'python|powershell'}\"")
+            print("   排查: wsl-serial --force-release-port "
+                  f"{port}  或关闭占用串口的程序")
         elif status == 'PORT_NOT_FOUND':
             print(f"❌ {port} 不存在 —— 配置的端口不对或设备未接入。")
         elif status == 'TIMEOUT':
@@ -280,7 +361,7 @@ try {{
             if not self.quiet:
                 print("💡 非交互环境，跳过端口选择。可运行 'wsl-serial -d' 查看可用端口。")
         return False
-    
+
     def _build_ps_command_block(self, command: str, marker: str, read_timeout: int,
                                initial_wait: int, max_attempts: int,
                                check_interval: int) -> str:
@@ -322,8 +403,8 @@ try {{
     def _ps_runner(self, ps_script: str, timeout: int):
         """Run a PowerShell script once."""
         return subprocess.run(
-            ['/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe',
-             '-Command', ps_script],
+            [POWERSHELL, '-Command', ps_script],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             universal_newlines=True,
@@ -336,6 +417,11 @@ try {{
 
     RESIDENT_PS = r'''
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+function Emit-Lost([string]$msg) {
+    $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($msg))
+    [Console]::Out.WriteLine("E CLOSED " + $b64)
+    [Console]::Out.Flush()
+}
 $port = New-Object System.IO.Ports.SerialPort "%PORT%", %BAUD%
 $port.ReadTimeout = 2000
 $port.WriteTimeout = 1500
@@ -347,11 +433,19 @@ try {
     [Console]::Out.Flush()
     exit 1
 }
+try {
+    if (-not $port.IsOpen) { throw "serial port closed right after open" }
+} catch {
+    Emit-Lost $_.Exception.Message
+    try { $port.Close() } catch {}
+    exit 2
+}
 # wake the shell: send newlines until a real prompt comes back (the device
 # shell can stall for a few seconds after the port is reopened)
 $woke = $false
 try {
-    for ($i = 0; $i -lt 10; $i++) {
+    for ($i = 0; $i -lt 20; $i++) {
+        if (-not $port.IsOpen) { throw "serial port closed while waking device" }
         $port.WriteLine("")
         Start-Sleep -Milliseconds 300
         if ($port.BytesToRead -gt 0) {
@@ -360,7 +454,11 @@ try {
         }
     }
     $port.DiscardInBuffer()
-} catch {}
+} catch {
+    Emit-Lost $_.Exception.Message
+    try { $port.Close() } catch {}
+    exit 3
+}
 [Console]::Out.WriteLine($(if ($woke) { "E READY" } else { "E NOWAKE" }))
 [Console]::Out.Flush()
 while ($true) {
@@ -368,8 +466,19 @@ while ($true) {
     if ($null -eq $line) { break }
     if ($line -eq "QUIT") { break }
     $parts = $line.Split("`t")
-    if ($parts.Count -lt 2) { continue }
     $marker = $parts[0]
+    # health probe used by the server supervisor: reports whether the .NET
+    # SerialPort handle is still open, without touching the device
+    if ($marker -eq "__WSLPING__") {
+        $open = "0"
+        try {
+            if ($null -ne $port -and $port.IsOpen) { $open = "1" }
+        } catch {}
+        [Console]::Out.WriteLine("P " + $open)
+        [Console]::Out.Flush()
+        continue
+    }
+    if ($parts.Count -lt 2) { continue }
     try {
         $cmd = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[1]))
     } catch {
@@ -382,6 +491,7 @@ while ($true) {
     $emptyReads = 0
     $hasData = $false
     try {
+        if (-not $port.IsOpen) { throw "serial port closed" }
         $port.DiscardInBuffer()
         $port.WriteLine($cmd)
         $port.WriteLine("echo " + $marker)
@@ -406,7 +516,14 @@ while ($true) {
             $attempts++
         }
     } catch {
-        $response = $response + "`n[SERIAL_ERROR] " + $_.Exception.Message
+        # The port was closed/unplugged (e.g. the board re-enumerated).
+        # Report a distinguishable event and exit so the server supervisor
+        # can reopen the port with a fresh SerialPort object. Never append
+        # the error to the command output: that made failures look like
+        # successful output ([SERIAL_ERROR] ... with ok=true).
+        Emit-Lost $_.Exception.Message
+        try { $port.Close() } catch {}
+        exit 4
     }
     $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($response))
     [Console]::Out.WriteLine("R " + $b64)
@@ -415,90 +532,242 @@ while ($true) {
 try { $port.Close() } catch {}
 '''
 
+    @staticmethod
+    def _pump_output(proc, q):
+        """Move PowerShell stdout lines into a queue (thread target)."""
+        try:
+            for line in proc.stdout:
+                q.put(line)
+        except Exception:
+            pass
+        finally:
+            q.put(None)  # EOF marker: the PowerShell process exited
+
+    @staticmethod
+    def _decode_b64_text(data: str) -> str:
+        try:
+            return base64.b64decode(data.strip()).decode('utf-8',
+                                                          errors='replace')
+        except Exception:
+            return (data or '').strip()
+
     def start_session(self) -> bool:
-        """Start the resident PowerShell session holding the port open."""
+        """Start (or restart) the resident PowerShell session holding the
+        serial port open. On failure records a human-readable reason in
+        self._last_open_error and returns False."""
+        self.stop_session()
+        self._last_open_error = None
         script = self.RESIDENT_PS.replace('%PORT%', str(self.port)).replace(
             '%BAUD%', str(self.baudrate))
         try:
             proc = subprocess.Popen(
-                ['/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe',
-                 '-NoProfile', '-NonInteractive', '-Command', script],
+                [POWERSHELL, '-NoProfile', '-NonInteractive', '-Command', script],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 universal_newlines=True, encoding='utf-8', errors='replace',
                 bufsize=1)
         except Exception as e:
-            if not self.quiet: print(f"⚠️ Resident session start failed: {e} (fallback to one-shot)")
+            self._last_open_error = f'无法启动 PowerShell: {e}'
+            if not self.quiet:
+                print(f"⚠️ 常驻会话启动失败: {e} (回退到逐条命令模式)")
             return False
-        # wait for READY banner
-        import threading, queue as _q
-        q = _q.Queue()
-        threading.Thread(target=lambda: [q.put(l) for l in proc.stdout],
+
+        # wait for the READY banner (PS cold start can exceed 8s on a loaded
+        # Windows host)
+        q = _queue.Queue()
+        threading.Thread(target=self._pump_output, args=(proc, q),
                          daemon=True).start()
-        try:
-            banner = q.get(timeout=30)  # PS cold start can exceed 8s on loaded hosts
-        except Exception:
-            proc.kill()
-            if not self.quiet: print("⚠️ Resident session no banner (fallback to one-shot)")
+
+        def kill_proc():
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+
+        banner = None
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            try:
+                raw = q.get(timeout=max(0.1, deadline - time.time()))
+            except Exception:
+                break
+            if raw is None:
+                self._last_open_error = '常驻串口会话意外退出'
+                kill_proc()
+                return False
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith('E OPEN_FAIL'):
+                msg = line[len('E OPEN_FAIL'):].strip()
+                self._last_open_error = self._human_error(msg)
+                kill_proc()
+                if not self.quiet:
+                    print(f"⚠️ 串口打开失败: {self._last_open_error}")
+                return False
+            if line.startswith('E CLOSED'):
+                msg = self._decode_b64_text(line[len('E CLOSED'):])
+                self._last_open_error = f'端口在启动过程中被关闭: {msg}'
+                kill_proc()
+                if not self.quiet:
+                    print(f"⚠️ {self._last_open_error}")
+                return False
+            if line.startswith('E READY') or line.startswith('E NOWAKE'):
+                banner = line
+                break
+            if line.startswith('E '):
+                self._last_open_error = line[2:].strip()
+                kill_proc()
+                return False
+            # ignore unrelated PowerShell noise and keep waiting
+
+        if banner is None:
+            kill_proc()
+            self._last_open_error = '常驻串口会话启动超时（PowerShell 无响应）'
+            if not self.quiet:
+                print("⚠️ 常驻会话无响应 (回退到逐条命令模式)")
             return False
-        if banner.startswith('E OPEN_FAIL'):
-            proc.kill()
-            print(f"⚠️ Resident session refused: {banner.strip()} (fallback to one-shot)")
-            return False
+
         # E READY (shell awake) or E NOWAKE (shell didn't answer wake pings;
         # session still usable, empty-retry will cover the first commands)
         self._proc = proc
         self._q = q
         self._cmd_seq = 0
-        if not self.quiet: print("⚡ Resident session active (port held open)")
+        self.serial_state = 'connected'
+        self.connected_at = time.time()
+        self.last_error = None
+        if self._ever_connected:
+            # every successful reopen after the first counts as a reconnect
+            self.reconnect_count += 1
+            self.last_reconnect_at = time.time()
+        else:
+            self._ever_connected = True
+        if not self.quiet:
+            print("⚡ Resident session active (port held open)")
+            if banner.startswith('E NOWAKE'):
+                print("⚠️ 设备 shell 暂未应答（板子可能正在启动），首条命令可能为空")
         return True
 
     def _session_alive(self) -> bool:
-        return getattr(self, '_proc', None) is not None and self._proc.poll() is None
+        return getattr(self, '_proc', None) is not None and \
+            self._proc.poll() is None
+
+    def _mark_serial_lost(self, detail: str = None):
+        self.serial_state = 'reconnecting'
+        self.last_error = detail or '串口连接已断开（端口被关闭）'
+        if not self.quiet:
+            print(f"⚠️ 串口连接断开: {self.last_error}")
+
+    def _read_protocol_line(self, deadline: float):
+        """Read one resident-session protocol line. Returns
+        ('R', b64) | ('P', '0'/'1') | ('CLOSED', msg) | ('E', msg) or
+        raises queue.Empty on timeout."""
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise _queue.Empty
+            raw = self._q.get(timeout=remaining)
+            if raw is None:
+                raise EOFError('resident session exited')
+            if not raw:
+                continue
+            line = raw.rstrip('\r\n')
+            if line.startswith('R '):
+                return ('R', line[2:])
+            if line.startswith('P '):
+                return ('P', line[2:].strip())
+            if line.startswith('E CLOSED'):
+                return ('CLOSED', self._decode_b64_text(line[len('E CLOSED'):]))
+            if line.startswith('E '):
+                return ('E', line[2:].strip())
+            # ignore anything else (stale/unknown)
+            # a stale R line from a timed-out command must not be returned
+            # as the answer to the next command; keep reading
+
+    def _session_roundtrip(self, marker: str, payload: str,
+                           timeout: float):
+        """One request/response over the resident session. Returns a dict
+        {ok, output, marker, error, detail} or None if the session is
+        dead/unresponsive."""
+        if not self._session_alive() or self._q is None or self._proc is None:
+            return None
+        try:
+            self._proc.stdin.write(f"{marker}\t{payload}\n")
+            self._proc.stdin.flush()
+        except Exception as e:
+            self.last_error = f'串口会话写入失败: {e}'
+            return None
+        deadline = time.time() + timeout
+        try:
+            while True:
+                kind, value = self._read_protocol_line(deadline)
+                if kind == 'R':
+                    try:
+                        resp = base64.b64decode(value).decode('utf-8',
+                                                              errors='replace')
+                    except Exception as e:
+                        return {'ok': False, 'output': '', 'marker': marker,
+                                'error': 'bad_response',
+                                'detail': f'无法解码会话响应: {e}'}
+                    return {'ok': True, 'output': resp, 'marker': marker,
+                            'error': None, 'detail': None}
+                if kind == 'CLOSED':
+                    self._mark_serial_lost(value or '串口端口被关闭')
+                    return {'ok': False, 'output': '', 'marker': marker,
+                            'error': 'serial_closed',
+                            'detail': value or self.last_error}
+                if kind == 'E':
+                    return {'ok': False, 'output': '', 'marker': marker,
+                            'error': 'session_error', 'detail': value}
+                # 'P' replies are only expected for probes; ignore here
+        except _queue.Empty:
+            self.last_error = '串口会话响应超时'
+            return None
+        except EOFError:
+            self.last_error = '常驻串口会话已退出'
+            return None
+        except Exception as e:
+            self.last_error = f'串口会话异常: {e}'
+            return None
 
     def _session_execute(self, command: str, timeout: float = 10.0):
-        """Send one command over the resident session. Returns (raw_response,
-        marker) or None if the session is dead/unusable (caller may fall back)."""
+        """Send one command over the resident session.
+        Returns {'ok', 'output', 'marker', 'error', 'detail'}.
+        None means the session is dead/unresponsive (caller should reconnect)."""
         if not self._session_alive() or self._q is None or self._proc is None:
             return None
         self._cmd_seq += 1
         marker = f"__WSLRES_{self._cmd_seq}__"
         payload = base64.b64encode(command.encode('utf-8')).decode('ascii')
-        try:
-            self._proc.stdin.write(f"{marker}\t{payload}\n")
-            self._proc.stdin.flush()
-            line = self._q.get(timeout=timeout)
-        except Exception:
+        started = time.time()
+        res = self._session_roundtrip(marker, payload, timeout)
+        if res is None:
             return None
-        if line.startswith('R '):
+        if res['ok'] and res['output'].strip() == '':
+            # A completely empty response is usually a lost wake-up (the
+            # device shell was asleep). Drain stale lines, then retry once.
+            stale = 0
             try:
-                resp = base64.b64decode(line[2:]).decode('utf-8', errors='replace')
-                if resp.strip() == '':
-                    # drain any stale lines from previous commands before
-                    # retrying, so a late response can't be misattributed
-                    stale = []
-                    try:
-                        while True:
-                            stale.append(self._q.get_nowait())
-                    except Exception:
-                        pass
-                    if stale and not self.quiet:
-                        print(f"⚠️ drained {len(stale)} stale line(s)")
-                    time.sleep(0.3)
-                    self._cmd_seq += 1
-                    marker = f"__WSLRES_{self._cmd_seq}__"
-                    self._proc.stdin.write(f"{marker}\t{payload}\n")
-                    self._proc.stdin.flush()
-                    line2 = self._q.get(timeout=timeout)
-                    if line2.startswith('R '):
-                        resp = base64.b64decode(line2[2:]).decode('utf-8',
-                                                                   errors='replace')
-                return (resp, marker)
-            except Exception as e:
-                return (f"[session error] bad response: {e}", marker)
-        if line.startswith('E '):
-            return (f"[session error] {line.strip()}", marker)
-        return None
+                while True:
+                    self._q.get_nowait()
+                    stale += 1
+            except Exception:
+                pass
+            if stale and not self.quiet:
+                print(f"⚠️ 丢弃 {stale} 条过期会话响应")
+            time.sleep(0.3)
+            remaining = timeout - (time.time() - started)
+            if remaining > 1:
+                self._cmd_seq += 1
+                marker = f"__WSLRES_{self._cmd_seq}__"
+                res2 = self._session_roundtrip(marker, payload, remaining)
+                if res2 is not None:
+                    res = res2
+        return res
 
     def stop_session(self):
         """Shut down the resident session cleanly."""
@@ -513,6 +782,10 @@ try { $port.Close() } catch {}
                     proc.wait(timeout=3)
                 except Exception:
                     proc.kill()
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
         except Exception:
             try:
                 proc.kill()
@@ -520,6 +793,81 @@ try { $port.Close() } catch {}
                 pass
         self._proc = None
         self._q = None
+        self._cmd_seq = 0
+
+    def session_ping(self, timeout: float = 3.0) -> bool:
+        """Check that the resident session is alive AND its serial handle is
+        still open. Never writes to the device."""
+        if not self._session_alive() or self._q is None or self._proc is None:
+            return False
+        try:
+            self._proc.stdin.write("__WSLPING__\t\n")
+            self._proc.stdin.flush()
+        except Exception as e:
+            self.last_error = f'串口会话写入失败: {e}'
+            return False
+        deadline = time.time() + timeout
+        try:
+            while True:
+                kind, value = self._read_protocol_line(deadline)
+                if kind == 'P':
+                    if value == '1':
+                        return True
+                    self._mark_serial_lost('串口句柄已关闭（PING 返回 0）')
+                    return False
+                if kind == 'CLOSED':
+                    self._mark_serial_lost(value)
+                    return False
+                if kind == 'E':
+                    self.last_error = value
+                    return False
+                # skip stale R lines
+        except _queue.Empty:
+            self.last_error = '串口会话无响应（PING 超时）'
+            return False
+        except EOFError:
+            self.last_error = '常驻串口会话已退出'
+            return False
+        except Exception as e:
+            self.last_error = f'串口会话异常: {e}'
+            return False
+
+    def reconnect_once(self) -> bool:
+        """Stop the old resident session and open a fresh one (one attempt)."""
+        self.stop_session()
+        self.serial_state = 'connecting'
+        self.reconnect_attempts += 1
+        if self.start_session():
+            self.is_connected = True
+            self.serial_state = 'connected'
+            self.reconnect_attempts = 0
+            self.last_error = None
+            return True
+        self.is_connected = False
+        self.serial_state = 'reconnecting'
+        self.last_error = self._last_open_error or '串口重连失败'
+        return False
+
+    def reconnect(self, timeout: float = 30.0, announce: bool = True) -> bool:
+        """Keep trying to reopen the serial port until timeout."""
+        started = time.time()
+        while time.time() - started < timeout:
+            attempt = self.reconnect_attempts + 1
+            if announce and not self.quiet:
+                print(f"🔄 重连串口 {self.port} (第 {attempt} 次)...")
+            if self.reconnect_once():
+                if announce and not self.quiet:
+                    print(f"✅ 串口已重新连接 ({self.port} @ {self.baudrate})")
+                return True
+            if announce and not self.quiet:
+                print(f"   ❌ {self.last_error}")
+            remaining = timeout - (time.time() - started)
+            if remaining <= 0:
+                break
+            time.sleep(min(2.0, remaining))
+        if announce and not self.quiet:
+            print(f"❌ 重连失败: {self.last_error}")
+        return False
 
     def execute_command(self, command: str) -> str:
         """Execute a single command; prefers the resident session, falls back
@@ -527,22 +875,40 @@ try { $port.Close() } catch {}
         if not self.is_connected:
             return "Error: Not connected"
 
-        if self._session_alive():
+        if self.serial_state != 'connected' or not self._session_alive():
+            if not self.quiet:
+                print("⚠️ 串口未连接，正在尝试重连...")
+            self.reconnect(timeout=10, announce=not self.quiet)
+
+        for _attempt in range(2):
+            if not self._session_alive():
+                self.start_session()
+            if not self._session_alive():
+                break
             r = self._session_execute(command)
-            if r is not None:
-                resp, marker = r
-                return self._clean_response(resp, command, marker)
-            # session died mid-command: restart and retry once on the new
-            # session; if that also fails, fall through to one-shot
-            if not self.quiet: print("⚠️ Resident session died, restarting...")
-            self.stop_session()
-            if not self.start_session():
-                pass  # fall through to one-shot
-            else:
-                r = self._session_execute(command)
-                if r is not None:
-                    resp, marker = r
-                    return self._clean_response(resp, command, marker)
+            if r is None:
+                if not self.quiet:
+                    print("⚠️ 串口会话无响应，正在重启会话...")
+                self.stop_session()
+                continue
+            if r['ok']:
+                return self._clean_response(r['output'], command, r['marker'])
+            if r['error'] == 'serial_closed':
+                detail = r.get('detail') or self.last_error
+                if not self.quiet:
+                    print(f"⚠️ 串口连接断开: {detail}")
+                self.stop_session()
+                if self.reconnect(timeout=10, announce=not self.quiet):
+                    r2 = self._session_execute(command)
+                    if r2 is not None and r2['ok']:
+                        return self._clean_response(r2['output'], command,
+                                                    r2['marker'])
+                return (f"Error: 串口连接已断开（{detail}）。自动重连未成功，"
+                        "请检查设备/端口后输入 reconnect")
+            return f"Error: {r.get('detail') or r['error']}"
+
+        # no usable resident session: release the port for the one-shot path
+        self.stop_session()
 
         # ---- one-shot fallback ----
         read_timeout = 2000
@@ -569,12 +935,14 @@ try {{
             result = self._ps_runner(ps_script, 8)
             if result.returncode == 0:
                 out = result.stdout
+                if 'ERROR:' in out:
+                    return f"Error: {out.strip()}"
                 m = re.search(r'__CMD_BEGIN__\r?\n(.*?)\r?\n?__CMD_END__', out, re.S)
                 if m:
                     return self._clean_response(m.group(1), command, marker)
                 return out.strip()
             else:
-                return f"Error: {result.stderr}"
+                return f"Error: {result.stderr.strip() or 'PowerShell failed'}"
         except subprocess.TimeoutExpired:
             return "Error: Command timeout"
         except Exception as e:
@@ -635,45 +1003,70 @@ try {{
 
     def execute_batch(self, commands: List[str], per_cmd_timeout: int = 6,
                       fail_fast: bool = True) -> List[Dict]:
-        """Execute many commands. Prefers the resident session (one open port,
-        no per-command PowerShell startup); fails fast after 2 consecutive
-        empty responses (device likely hung)."""
+        """Execute many commands over one resident session.
+
+        Failures are explicit (ok=False + error code) instead of being
+        embedded in the output. On a lost serial port the remaining commands
+        are skipped immediately (the server reconnects and may retry)."""
         if not self.is_connected:
-            return [{'command': '', 'output': 'Error: Not connected', 'ok': False}]
+            return [{'command': c, 'output': 'Error: Not connected', 'ok': False,
+                     'error': 'not_connected'} for c in commands]
+
+        # a dead resident process is restarted once up front
+        if not self._session_alive():
+            self.start_session()
 
         outputs = []
         consecutive_empty = 0
-        aborted = False
+        aborted = None
         for command in commands:
             if aborted:
                 outputs.append({'command': command,
-                                'output': 'Error: skipped (fail-fast aborted)',
-                                'ok': False})
+                                'output': f'Error: skipped ({aborted})',
+                                'ok': False, 'error': aborted})
                 continue
             r = self._session_execute(command, timeout=per_cmd_timeout)
             if r is None:
-                # try one session restart, then give up on remaining
-                if not self.quiet: print("⚠️ Session unusable, attempting restart...")
+                # one restart attempt, then give up on this batch
+                if not self.quiet:
+                    print("⚠️ 串口会话无响应，正在重启会话...")
                 self.stop_session()
                 if self.start_session():
                     r = self._session_execute(command, timeout=per_cmd_timeout)
-            if r is None or r[0].strip() == '':
+            if r is None:
+                outputs.append({'command': command,
+                                'output': 'Error: 串口会话无响应（设备可能未启动/已挂起）',
+                                'ok': False, 'error': 'session_unresponsive'})
+                aborted = 'session_unresponsive'
+                continue
+            if not r['ok']:
+                detail = r.get('detail') or r['error']
+                outputs.append({'command': command,
+                                'output': f'❌ 串口连接断开: {detail}',
+                                'ok': False, 'error': r['error']})
+                if r['error'] == 'serial_closed':
+                    aborted = 'serial_closed'
+                elif fail_fast:
+                    aborted = r['error']
+                continue
+            if r['output'].strip() == '':
                 consecutive_empty += 1
                 outputs.append({'command': command,
-                                'output': 'Error: no response (empty)',
-                                'ok': False})
+                                'output': 'Error: 无响应（空输出）',
+                                'ok': False, 'error': 'empty_response'})
                 if fail_fast and consecutive_empty >= 2:
-                    if not self.quiet: print("❌ 2 consecutive empty responses, aborting batch "
-                                    "(device likely hung)")
-                    aborted = True
-            else:
-                consecutive_empty = 0
-                outputs.append({'command': command,
-                                'output': self._clean_response(r[0], command, r[1]),
-                                'ok': True})
+                    if not self.quiet:
+                        print("❌ 连续 2 条命令无响应，中止批处理（设备可能已挂起）")
+                    aborted = 'device_unresponsive'
+                continue
+            consecutive_empty = 0
+            outputs.append({'command': command,
+                            'output': self._clean_response(
+                                r['output'], command, r['marker']),
+                            'ok': True, 'error': None})
         return outputs
-    
-    _BUILTIN_CMDS = ['help', 'uboot', 'reconnect', 'quit', 'exit', 'q',
+
+    _BUILTIN_CMDS = ['help', 'uboot', 'reconnect', 'status', 'quit', 'exit', 'q',
                      'ls ', 'ps -A', 'pwd', 'date', 'uptime', 'df -h',
                      'free', 'dmesg ', 'logcat ', 'getprop ', 'cat ',
                      'cd ', 'echo ', 'head ', 'tail ', 'grep ', 'mount']
@@ -696,9 +1089,11 @@ try {{
                         out = self.execute_command(glob_cmd)
                         if out and not out.startswith('Error'):
                             cands = [l.strip() for l in out.split('\n') if l.strip()]
+                            # Prefix matching: candidates should start with fragment
+                            # Also include if fragment is a directory prefix
                             self._completion_cache = [
                                 c for c in cands
-                                if c.startswith(frag.rsplit('/', 1)[0] or '/')]
+                                if c.startswith(frag) or frag in c]
                     except Exception:
                         self._completion_cache = []
                 results = self._completion_cache
@@ -710,27 +1105,198 @@ try {{
         except IndexError:
             return None
 
-    def interactive_mode(self):
-        """Optimized interactive command mode with Tab completion"""
+    def interactive_mode(self, server_mode=False):
+        """Interactive command mode (server client or local resident session)."""
+        if server_mode:
+            return self._interactive_server()
+        return self._interactive_local()
+
+    @staticmethod
+    def _print_server_status():
+        st = _server_status(timeout=3)
+        if st is None:
+            print(f"❌ 服务器未运行或无响应  (socket: {SOCKET_PATH})")
+            print(f"   原因: {_LAST_CLIENT_ERROR or '未知'}")
+            print("   可运行: wsl-serial --server-start")
+            return
+        state = st.get('state')
+        icon = {'connected': '✅', 'connecting': '🔄',
+                'reconnecting': '🔄'}.get(state, '❌')
+        label = f"{icon} {_state_text(state)}"
+        print("📡 服务器状态")
+        print(f"   串口    : {st.get('port')} @ {st.get('baud')}")
+        print(f"   状态    : {label}")
+        if state != 'connected' and st.get('last_error'):
+            print(f"   最后错误: {st.get('last_error')}")
+        if st.get('reconnect_attempts'):
+            print(f"   重连次数: {st.get('reconnect_attempts')}")
+        if st.get('reconnects_total'):
+            last = st.get('last_reconnect_at')
+            when = (time.strftime('%H:%M:%S', time.localtime(last))
+                    if last else 'unknown')
+            print(f"   累计自动重连: {st.get('reconnects_total')} 次"
+                  f"（最近 {when}）")
+        if st.get('connected_for') is not None:
+            print(f"   已连接  : {st.get('connected_for')}s")
+        print(f"   进程    : PID {st.get('pid')}, uptime {st.get('uptime')}s")
+        print(f"   日志    : {st.get('log')}")
+
+    def _interactive_server(self):
+        print(f"🎮 Interactive mode (server client on {SOCKET_PATH})")
+        print("Type 'quit' to exit, 'help' for commands, 'uboot' for U-Boot commands")
+        print("Commands: status (连接状态), reconnect (立即重连串口)")
+        print("⚡ Fast response via server mode")
+
+        if READLINE:
+            completion_cache = {'key': None, 'results': []}
+
+            def server_complete(text, state):
+                line = readline.get_line_buffer()
+                results = []
+                if state == 0:
+                    m = re.match(
+                        r'^\s*(cd|cat|ls|head|tail|grep|more|md5sum|chmod|rm|cp|mv)\s+(.*)$',
+                        line)
+                    if m and m.group(2):
+                        frag = m.group(2)
+                        if completion_cache['key'] != line:
+                            completion_cache['key'] = line
+                            completion_cache['results'] = []
+                            try:
+                                glob_cmd = f'ls -1dp {frag}* 2>/dev/null | head -20'
+                                glob_results = _client_request([glob_cmd], timeout=15)
+                                if glob_results and len(glob_results) > 0 and glob_results[0]['ok']:
+                                    out = glob_results[0]['output']
+                                    cands = [l.strip() for l in out.split('\n')
+                                             if l.strip()]
+                                    completion_cache['results'] = [
+                                        c for c in cands
+                                        if c.startswith(frag) or frag in c]
+                            except Exception:
+                                completion_cache['results'] = []
+                        results = completion_cache['results']
+                    if not results:
+                        results = [c for c in self._BUILTIN_CMDS
+                                   if c.startswith(text)] if text \
+                            else list(self._BUILTIN_CMDS)
+                try:
+                    return results[state]
+                except IndexError:
+                    return None
+
+            readline.set_completer(server_complete)
+            readline.set_completer_delims(' \t\n')
+            readline.parse_and_bind('tab: menu-complete')
+            print("⌨️  Tab completion enabled (commands + device paths)")
+        else:
+            print("⚠️ readline not available, completion disabled")
+
+        print("-" * 55)
+
+        last_state = {'value': None}
+
+        def refresh_status(announce=True):
+            st = _server_status(timeout=2)
+            if st is None:
+                return None
+            state = st.get('state')
+            if announce and state != last_state['value']:
+                if state == 'connected':
+                    print(f"✅ 串口已连接: {st.get('port')} @ "
+                          f"{st.get('baud')}")
+                else:
+                    err = st.get('last_error') or '串口未连接'
+                    print(f"⚠️ 串口未连接: {err}")
+                    print("   🔄 服务器正在后台自动重连；"
+                          "输入 status 查看详情，reconnect 立即重试")
+                last_state['value'] = state
+            return st
+
+        refresh_status()
+
+        while True:
+            try:
+                refresh_status()
+                user_input = input("serial> ").strip()
+
+                if user_input.lower() in ['quit', 'exit', 'q']:
+                    break
+                elif user_input.lower() == 'help':
+                    self._show_help()
+                elif user_input.lower() == 'uboot':
+                    self._show_uboot_help()
+                elif user_input.lower() == 'status':
+                    self._print_server_status()
+                elif user_input.lower() == 'reconnect':
+                    print("🔄 正在重连串口（最多 10 秒；失败后后台仍会继续重试）...")
+                    resp = _server_request(['__WSLSERVER_RECONNECT__'],
+                                           timeout=35)
+                    if resp and resp.get('results'):
+                        print(resp['results'][0].get('output') or '')
+                    else:
+                        print(f"❌ 无法连接服务器: "
+                              f"{_LAST_CLIENT_ERROR or '未知错误'}")
+                        if not _socket_alive():
+                            print("🔄 服务器已断开，正在自动重启...")
+                            if _ensure_server():
+                                print("✅ 服务器已重启，正在后台连接串口")
+                            else:
+                                print("❌ 服务器重启失败，请检查设备后重试")
+                    last_state['value'] = None
+                elif user_input:
+                    results = _client_request([user_input], timeout=20)
+                    if results is None:
+                        err = _LAST_CLIENT_ERROR
+                        if not _socket_alive():
+                            print("⚠️ 服务器已断开，正在自动重启...")
+                            if _ensure_server():
+                                print("✅ 服务器已重启，重试命令...")
+                                results = _client_request([user_input], timeout=20)
+                            else:
+                                print("❌ 服务器重启失败，请检查设备/端口")
+                        if results is None:
+                            print(f"❌ 请求失败: "
+                                  f"{err or _LAST_CLIENT_ERROR or '未知错误'}")
+                            last_state['value'] = None
+                            continue
+                    r = results[0] if results else None
+                    if r and r.get('ok'):
+                        out = r.get('output') or ''
+                        print(out if out.strip() else "(ok, no output)")
+                        last_state['value'] = 'connected'
+                    else:
+                        msg = ((r or {}).get('output') or
+                               _LAST_CLIENT_ERROR or '未知错误')
+                        print(msg if str(msg).startswith('❌') else f"❌ {msg}")
+                        # force a status refresh on the next prompt
+                        last_state['value'] = None
+                # empty input: just continue
+            except KeyboardInterrupt:
+                print("\n👋 Goodbye!")
+                break
+            except EOFError:
+                print("\n👋 Goodbye!")
+                break
+
+    def _interactive_local(self):
+        """Interactive mode with a locally owned resident serial session."""
         if not self.is_connected:
             print("❌ Not connected to device")
             return
 
         if READLINE:
             readline.set_completer(self._complete)
-            # complete on everything including '/' and '-' (path chars)
             readline.set_completer_delims(' \t\n')
-            readline.parse_and_bind('tab: complete')
+            readline.parse_and_bind('tab: menu-complete')
             print("⌨️  Tab completion enabled (commands + device paths)")
         else:
             print("⚠️ readline not available, completion disabled")
 
         print(f"🎮 Interactive mode on {self.port} @ {self.baudrate}")
         print("Type 'quit' to exit, 'help' for commands, 'uboot' for U-Boot commands")
-        print("⚡ Optimized for fast response (ls, ps, etc.)")
+        print("Commands: status (连接状态), reconnect (重新打开串口)")
         print("-" * 55)
-        
-        consecutive_empty = 0
+
         while True:
             try:
                 user_input = input(f"{self.port}> ").strip()
@@ -741,46 +1307,40 @@ try {{
                     self._show_help()
                 elif user_input.lower() == 'uboot':
                     self._show_uboot_help()
+                elif user_input.lower() == 'status':
+                    print(f"🔌 串口: {self.port} @ {self.baudrate}")
+                    print(f"   状态: {self.serial_state}")
+                    if self.last_error:
+                        print(f"   最后错误: {self.last_error}")
+                    print(f"   重连次数: {self.reconnect_attempts}")
                 elif user_input.lower() == 'reconnect':
-                    print("🔄 restarting resident session...")
-                    self.stop_session()
-                    self.is_connected = True
-                    if self.start_session():
-                        print("✅ resident session active")
-                        consecutive_empty = 0
-                    else:
-                        print("⚠️ session start failed (one-shot fallback)")
+                    self.reconnect(timeout=30, announce=True)
                 elif user_input:
                     result = self.execute_command(user_input)
-                    # empty output is legitimate (e.g. 'cd' prints nothing):
-                    # only warn on real failures, not on empty-but-successful
-                    if result is None or str(result).startswith('Error'):
-                        consecutive_empty += 1
-                        print("⚠️ (无响应 — 设备 shell 未应答;重启板子或输入 reconnect)")
-                        if consecutive_empty >= 3 and not self._session_alive():
-                            print("🔄 session dead, restarting...")
-                            self.stop_session()
-                            self.start_session()
-                            consecutive_empty = 0
+                    if result is None:
+                        print("⚠️ 无响应 —— 设备 shell 未应答；"
+                              "重启板子或输入 reconnect")
+                    elif str(result).startswith('Error'):
+                        print(f"❌ {result}")
+                    elif str(result).strip():
+                        print(result)
                     else:
-                        consecutive_empty = 0
-                        if str(result).strip():
-                            print(result)
-                        else:
-                            print("(ok, no output)")
-                    
+                        print("(ok, no output)")
             except KeyboardInterrupt:
                 print("\n👋 Goodbye!")
                 break
-    
+            except EOFError:
+                print("\n👋 Goodbye!")
+                break
+
     def _show_help(self):
         """Show common commands"""
         help_text = """
 📱 Common Commands (⚡ = optimized):
-  
+
   Android/Linux Commands:
   ⚡ ls                         # List files
-  ⚡ ps -A                      # List processes  
+  ⚡ ps -A                      # List processes
   ⚡ pwd                        # Current directory
   ⚡ date                       # Current date/time
   ⚡ uptime                     # System uptime
@@ -790,38 +1350,43 @@ try {{
   logcat -d | tail -10         # Application logs
   getprop ro.product.model     # Device model
   cat /proc/meminfo | head -5  # Memory details
-  
+
+  Session:
+  status                       # 查看串口连接状态/自动重连进度
+  reconnect                    # 立即重新打开串口（设备重启/换口后）
+  quit                         # 退出 (Ctrl-D 也可以)
+
   Type 'uboot' for U-Boot commands
         """
         print(help_text)
-    
+
     def _show_uboot_help(self):
         """Show U-Boot commands"""
         uboot_help = """
 🔧 U-Boot Commands:
-  
+
   Environment Variables:
   printenv                     # Show all variables
   setenv bootargs 'args'       # Set boot arguments
   saveenv                      # Save environment
-  
+
   Memory Operations:
   md 0x280000                  # Display memory
   mw 0x280000 0x12345678       # Write memory
   cp 0x280000 0x300000 0x1000  # Copy memory
-  
+
   Storage Operations:
   mmc list                     # List MMC devices
   mmc part                     # Show partitions
   sf probe                     # Probe SPI flash
-  
+
   Boot Operations:
   boot                         # Start kernel
   bootm 0x280000              # Boot from memory
   reset                       # Reset system
         """
         print(uboot_help)
-    
+
     def cleanup(self):
         """Clean up resources"""
         self.is_connected = False
@@ -837,8 +1402,14 @@ try {{
 # problem and per-invocation PowerShell startup). Clients talk to it over a
 # Unix socket with a tiny JSON-line protocol.
 
-SOCKET_PATH = os.path.expanduser("~/.wsl-serial/wsl-serial.sock")
-SERVER_START_TIMEOUT = 45.0  # PS cold start on a loaded host can take 10s+ each
+SOCKET_PATH = os.path.expanduser(
+    os.environ.get('WSL_SERIAL_SOCKET') or '~/.wsl-serial/wsl-serial.sock')
+# the server binds the socket before touching the serial port, so this only
+# has to cover Python startup. Serial connection happens in the background.
+SERVER_START_TIMEOUT = float(
+    os.environ.get('WSL_SERIAL_SERVER_START_TIMEOUT', '20'))
+
+_LAST_CLIENT_ERROR = None
 
 
 def _socket_alive(path: str = None) -> bool:
@@ -855,142 +1426,745 @@ def _socket_alive(path: str = None) -> bool:
         return False
 
 
-def _client_request(commands, timeout=60.0):
-    """Send commands to the server. Returns list of {command, output, ok}
-    dicts, or None if server unreachable."""
+def force_release_port(port: str) -> dict:
+    """Force release a COM port by killing processes holding it via Windows PowerShell.
+    Returns {'success': bool, 'killed_processes': list, 'error': str}.
+
+    Note: This function requires Windows PowerShell to be accessible from WSL.
+    It finds processes with Serial/TTY DLLs loaded and kills them to release the port.
+    It also kills wsl_serial processes in WSL that may be holding the port.
+    """
+    killed = []
+    errors = []
+
+    # Step 1: stop our own server processes (most common case). Match both
+    # wsl_serial.py and the installed wsl-serial symlink, and never touch the
+    # current process (the old pkill patterns could kill unrelated clients).
     try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(timeout)
-        s.connect(SOCKET_PATH)
-        req = json.dumps({'commands': commands}) + '\n'
-        s.sendall(req.encode('utf-8'))
-        buf = b''
-        while b'\n' not in buf:
-            chunk = s.recv(65536)
-            if not chunk:
+        for pid in _stop_server_processes():
+            killed.append({'pid': pid, 'name': 'wsl-serial --server'})
+    except Exception as e:
+        errors.append(f'Failed to stop wsl-serial server in WSL: {e}')
+
+    # Step 2: Try to kill Windows processes with Serial/TTY modules
+    try:
+        ps_script = '''
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$processes = Get-Process | Where-Object {
+    try {
+        $modules = $_.Modules
+        foreach ($mod in $modules) {
+            if ($mod.FileName -like "*Serial*" -or $mod.FileName -like "*tty*") {
+                $_
                 break
-            buf += chunk
-        s.close()
-        line = buf.split(b'\n')[0].decode('utf-8', errors='replace')
-        return json.loads(line).get('results')
+            }
+        }
+    } catch {}
+}
+
+$result = @()
+foreach ($proc in $processes) {
+    $result += @{
+        PID = $proc.Id
+        Name = $proc.ProcessName
+        Path = $proc.Path
+    }
+}
+
+if ($result.Count -gt 0) {
+    $result | ConvertTo-Json -Depth 2
+} else {
+    "[]"
+}
+        '''.strip()
+
+        result = subprocess.run(
+            [POWERSHELL, '-Command', ps_script],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=30
+        )
+
+        if result.returncode == 0 and result.stdout.strip():
+            output = result.stdout.strip()
+            if output.startswith('\ufeff'):
+                output = output[1:]
+
+            try:
+                processes = json.loads(output)
+                if isinstance(processes, dict):
+                    processes = [processes]
+
+                for proc_info in processes:
+                    pid = proc_info.get('PID')
+                    name = proc_info.get('Name')
+                    if pid:
+                        try:
+                            subprocess.run(['/mnt/c/Windows/System32/taskkill.exe', '/F', '/PID', str(pid)],
+                                         capture_output=True, timeout=5)
+                            killed.append({'pid': pid, 'name': f'{name} (Windows)'})
+                        except Exception as e:
+                            errors.append(f'Failed to kill Windows process {pid}: {e}')
+            except json.JSONDecodeError as e:
+                errors.append(f'Failed to parse PowerShell output: {e}')
+        else:
+            errors.append(f'PowerShell returned non-zero or empty output (code: {result.returncode})')
+    except subprocess.TimeoutExpired:
+        errors.append('Timeout while querying processes (PowerShell may be slow or inaccessible)')
+    except Exception as e:
+        errors.append(f'PowerShell error: {e}')
+
+    # Return result
+    return {
+        'success': len(killed) > 0,
+        'killed_processes': killed,
+        'error': '; '.join(errors) if errors else None
+    }
+
+
+def _pid_alive(pid: int) -> bool:
+    """True only for a live (non-zombie) process."""
+    try:
+        with open(f'/proc/{pid}/stat', 'r') as f:
+            stat = f.read()
+        # state is the field after the (possibly spaced) command name
+        state = stat.rsplit(')', 1)[1].split()[0]
+        return state != 'Z'
+    except OSError:
+        return False
+
+
+def _pid_uses_current_socket(pid: int) -> bool:
+    """Check (via /proc/<pid>/environ) that a server belongs to this HOME /
+    socket. Prevents --server-stop from killing a server of another user or
+    another test sandbox."""
+    try:
+        with open(f'/proc/{pid}/environ', 'rb') as f:
+            raw = f.read()
+    except OSError:
+        return True  # cannot inspect -> keep the old permissive behaviour
+    env = {}
+    for item in raw.split(b'\0'):
+        if b'=' in item:
+            key, value = item.split(b'=', 1)
+            env[key.decode('utf-8', 'replace')] = value.decode('utf-8',
+                                                               'replace')
+    custom = (env.get('WSL_SERIAL_SOCKET') or '').strip()
+    if custom:
+        sock = os.path.expanduser(custom)
+    else:
+        home = env.get('HOME')
+        if not home:
+            return True
+        sock = os.path.join(home, '.wsl-serial', 'wsl-serial.sock')
+    return os.path.abspath(sock) == os.path.abspath(SOCKET_PATH)
+
+
+def _pid_is_server(pid: int) -> bool:
+    """True only for a real wsl-serial server process (exact --server arg)
+    that owns the socket used by the current invocation."""
+    if pid == os.getpid():
+        return False
+    try:
+        with open(f'/proc/{pid}/cmdline', 'rb') as f:
+            raw = f.read()
+    except OSError:
+        return False
+    args = [a.decode('utf-8', 'replace') for a in raw.split(b'\0') if a]
+    if '--server' not in args:
+        return False
+    names = [os.path.basename(a) for a in args]
+    if not (any(a.endswith('wsl_serial.py') or a.endswith('wsl-serial')
+                for a in args) or
+            any(n in ('wsl_serial.py', 'wsl-serial') for n in names)):
+        return False
+    return _pid_uses_current_socket(pid)
+
+
+def _find_server_pids() -> List[int]:
+    """Find wsl-serial *server* processes, regardless of whether the tool was
+    invoked as wsl_serial.py, wsl-serial (installed symlink) or via python."""
+    me = os.getpid()
+    found = []
+    try:
+        for entry in os.listdir('/proc'):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == me:
+                continue
+            if _pid_is_server(pid):
+                found.append(pid)
+    except Exception:
+        pass
+    if found:
+        return sorted(set(found))
+    # /proc unavailable: fall back to pgrep. Anchor the pattern so that
+    # '--server-stop' / '--server-start' and the shell command line that
+    # contains them are never mistaken for a server.
+    for pattern in (r'wsl_serial\.py --server$', r'wsl-serial --server$'):
+        try:
+            r = subprocess.run(['pgrep', '-f', pattern],
+                               capture_output=True, text=True, timeout=5)
+            if r.returncode == 0:
+                for line in r.stdout.split():
+                    try:
+                        pid = int(line)
+                    except ValueError:
+                        continue
+                    if pid != me and _pid_is_server(pid):
+                        found.append(pid)
+        except Exception:
+            pass
+    return sorted(set(found))
+
+
+def _stop_server_processes(timeout: float = 6.0) -> List[int]:
+    """Terminate only wsl-serial server processes (never the current client)."""
+    pids = [p for p in _find_server_pids() if _pid_is_server(p)]
+    alive = set(pids)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            alive.discard(pid)
+    deadline = time.time() + timeout
+    while alive and time.time() < deadline:
+        alive = {p for p in alive if _pid_alive(p)}
+        if alive:
+            time.sleep(0.15)
+    for pid in alive:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return pids
+
+
+def _read_server_status_file() -> Optional[dict]:
+    try:
+        with open(_server_status_path(), 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
     except Exception:
         return None
 
 
-def _spawn_server():
-    """Start the server as a detached background process."""
+def _server_log_tail(max_chars: int = 1200) -> str:
+    path = _server_log_path()
     try:
-        subprocess.Popen(
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            data = f.read()
+        return data[-max_chars:].strip()
+    except Exception:
+        return ''
+
+
+def _state_text(state: str) -> str:
+    return {'connected': '已连接',
+            'connecting': '正在连接',
+            'reconnecting': '自动重连中',
+            'disconnected': '未连接'}.get(state or '', state or '未知')
+
+
+def _server_request(commands, timeout: float = 60.0, extra: dict = None):
+    """One JSON-line request to the server. Returns the decoded response dict
+    (which always carries a 'status' snapshot) or None on failure.
+    Sets the global _LAST_CLIENT_ERROR with a human-readable reason."""
+    global _LAST_CLIENT_ERROR
+    _LAST_CLIENT_ERROR = None
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        # control requests answer immediately; command batches may spend
+        # `timeout` per command plus reconnect time
+        control = commands in (['__WSLSERVER_STATUS__'],
+                               ['__WSLSERVER_STOP__'],
+                               ['__WSLSERVER_RECONNECT__'])
+        total = (timeout + 6) if control else \
+            (timeout * max(1, len(commands)) + 20)
+        sock.settimeout(total)
+        sock.connect(SOCKET_PATH)
+        payload = {'commands': commands, 'timeout': timeout}
+        if extra:
+            payload.update(extra)
+        sock.sendall((json.dumps(payload) + '\n').encode('utf-8'))
+        buf = b''
+        while b'\n' not in buf:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        if not buf:
+            _LAST_CLIENT_ERROR = '服务器关闭了连接（无响应）'
+            return None
+        line = buf.split(b'\n')[0].decode('utf-8', errors='replace')
+        resp = json.loads(line)
+        if not isinstance(resp, dict):
+            _LAST_CLIENT_ERROR = '服务器响应格式错误'
+            return None
+        return resp
+    except socket.timeout:
+        _LAST_CLIENT_ERROR = '请求超时（服务器忙或设备无响应）'
+        return None
+    except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError):
+        _LAST_CLIENT_ERROR = '服务器未运行'
+        return None
+    except Exception as e:
+        _LAST_CLIENT_ERROR = f'无法连接服务器: {e}'
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def _client_request(commands, timeout=60.0):
+    """Send commands to the server. Returns list of {command, output, ok}
+    dicts, or None if server unreachable."""
+    resp = _server_request(commands, timeout=timeout)
+    if resp is None:
+        return None
+    results = resp.get('results')
+    return results if isinstance(results, list) else None
+
+
+def _server_status(timeout: float = 3.0) -> Optional[dict]:
+    """Fetch the server's connection/health snapshot, or None if unreachable."""
+    resp = _server_request(['__WSLSERVER_STATUS__'], timeout=timeout)
+    if not resp:
+        return None
+    status = resp.get('status')
+    if isinstance(status, dict):
+        return status
+    # old server: status was not included in responses
+    results = resp.get('results') or []
+    if results and results[0].get('ok'):
+        try:
+            return json.loads(results[0].get('output') or '{}')
+        except Exception:
+            return None
+    return None
+
+
+def _wait_connected(timeout: float = REQUEST_RECONNECT_WAIT) -> Optional[dict]:
+    """Poll until the server reports its serial port is connected."""
+    deadline = time.time() + timeout
+    status = None
+    while time.time() < deadline:
+        status = _server_status(timeout=2)
+        if status and status.get('state') == 'connected':
+            return status
+        time.sleep(0.3)
+    return status
+
+
+def _print_spawn_failure(proc_pid: int = None):
+    status = _read_server_status_file()
+    reason = None
+    if status and (proc_pid is None or status.get('pid') == proc_pid):
+        reason = status.get('last_error') or status.get('state')
+    if reason:
+        print(f"❌ 串口服务启动失败: {reason}")
+    else:
+        print("❌ 串口服务启动失败（无法连接串口或服务器进程异常退出）")
+    tail = _server_log_tail()
+    if tail:
+        print(f"   服务器日志 ({_server_log_path()}):")
+        for line in tail.splitlines()[-8:]:
+            print(f"   | {line}")
+    print("   排查建议:")
+    print("   - 确认设备已连接，端口号正确: wsl-serial -d")
+    print("   - 关闭占用串口的程序，或运行: wsl-serial --force-release-port "
+          f"{_configured_port()}")
+    print("   - 查看详细日志: wsl-serial --server-health")
+
+
+def _spawn_server(verbose: bool = True) -> bool:
+    """Start the server as a detached background process and wait until its
+    socket is accepting clients."""
+    if _socket_alive():
+        # a live socket that does not answer is a hung server, not a success
+        return _server_status(timeout=2) is not None
+    os.makedirs(_state_dir(), exist_ok=True)
+    # remove a stale socket left behind by a crashed server
+    if os.path.exists(SOCKET_PATH):
+        try:
+            os.unlink(SOCKET_PATH)
+        except OSError:
+            pass
+    log_path = _server_log_path()
+    try:
+        if os.path.getsize(log_path) > 2 * 1024 * 1024:
+            os.replace(log_path, log_path + '.1')
+    except OSError:
+        pass
+    try:
+        logf = open(log_path, 'a', encoding='utf-8')
+        logf.write(f"\n--- spawn server {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
+        logf.flush()
+        proc = subprocess.Popen(
             [sys.executable, os.path.abspath(__file__), '--server'],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True)
+            stdin=subprocess.DEVNULL, stdout=logf, stderr=logf,
+            start_new_session=True, close_fds=True)
+        logf.close()
+    except Exception as e:
+        if verbose:
+            print(f"❌ 无法启动串口服务: {e}")
+        return False
+
+    deadline = time.time() + SERVER_START_TIMEOUT
+    while time.time() < deadline:
+        if _socket_alive():
+            # make sure it is our new server and that it answers
+            if _server_status(timeout=2) is not None:
+                return True
+        rc = proc.poll()
+        if rc is not None:
+            if verbose:
+                _print_spawn_failure(proc.pid)
+            return False
+        time.sleep(0.2)
+
+    try:
+        proc.kill()
     except Exception:
         pass
-    t0 = time.time()
-    while time.time() - t0 < SERVER_START_TIMEOUT:
-        if _socket_alive():
-            return True
-        time.sleep(0.3)
+    if verbose:
+        print(f"❌ 串口服务在 {SERVER_START_TIMEOUT:.0f}s 内未就绪（进程可能卡住）")
+        _print_spawn_failure(proc.pid)
     return False
 
 
+def _restart_server(verbose: bool = True) -> bool:
+    """Stop any existing server and start a fresh one."""
+    stopped = _stop_server_processes()
+    try:
+        if os.path.exists(SOCKET_PATH):
+            os.unlink(SOCKET_PATH)
+    except OSError:
+        pass
+    if verbose and stopped:
+        print(f"🛑 已停止旧服务器 (PID {', '.join(map(str, stopped))})")
+    return _spawn_server(verbose=verbose)
+
+
+def _ensure_server(verbose: bool = True) -> bool:
+    """Make sure a responsive server is available, restarting it if needed."""
+    if _socket_alive():
+        if _server_status(timeout=2) is not None:
+            return True
+        if verbose:
+            print("⚠️ 服务器 socket 存在但无响应，正在重启服务器...")
+        return _restart_server(verbose=verbose)
+    return _spawn_server(verbose=verbose)
+
+
 def run_server():
-    """Server main loop: hold the serial session, serve client requests."""
+    """Server main loop: own the serial port, auto-reconnect it, and serve
+    client requests over the Unix socket."""
     tool = WSLSerial()
     tool.quiet = True
-    serial_lock = threading.Lock()  # one request at a time: the resident
-    # session is a single stdin/stdout pipe, concurrent writers interleave
-    print(f"🖥️  wsl-serial server starting, socket={SOCKET_PATH}", flush=True)
-    if not tool.connect():
-        print("❌ server: cannot connect to serial device", flush=True)
-        return 1
-    if not tool._session_alive():
-        print("❌ server: resident session did not start", flush=True)
-        return 1
+    tool.port = tool.config.get('DEFAULT', 'port')
+    tool.baudrate = tool.config.getint('DEFAULT', 'baudrate')
+    tool.serial_state = 'connecting'
+    os.makedirs(_state_dir(), exist_ok=True)
 
-    # stale socket cleanup then bind
+    # In daemon mode stdout already *is* server.log (set up by _spawn_server);
+    # for a foreground/tty server we append to the log ourselves.
+    stdout_is_tty = sys.stdout.isatty()
+    log_fp = None
+    if stdout_is_tty:
+        try:
+            log_fp = open(_server_log_path(), 'a', encoding='utf-8',
+                          buffering=1)
+        except Exception:
+            pass
+
+    def log(msg: str):
+        line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+        print(line, flush=True)
+        # When spawned as a daemon stdout already *is* the log file, so only
+        # write it ourselves for a foreground/tty server (avoids duplicates).
+        if log_fp is not None and stdout_is_tty:
+            try:
+                log_fp.write(line + '\n')
+                log_fp.flush()
+            except Exception:
+                pass
+
+    stop_event = threading.Event()
+    serial_lock = threading.Lock()   # one user of the resident session at a time
+    status_lock = threading.Lock()
+    started_at = time.time()
+
+    def status_snapshot() -> dict:
+        with status_lock:
+            state = tool.serial_state
+            # between attempts reconnect_once sets 'connecting'; report the
+            # more useful 'reconnecting' once at least one attempt has failed
+            if state == 'connecting' and tool.last_error:
+                state = 'reconnecting'
+            return {
+                'pid': os.getpid(),
+                'state': state,
+                'port': tool.port,
+                'baud': tool.baudrate,
+                'last_error': tool.last_error,
+                'reconnect_attempts': tool.reconnect_attempts,
+                'reconnects_total': tool.reconnect_count,
+                'last_reconnect_at': tool.last_reconnect_at,
+                'connected_at': tool.connected_at,
+                'connected_for': (round(time.time() - tool.connected_at, 1)
+                                  if tool.connected_at and
+                                  tool.serial_state == 'connected' else None),
+                'uptime': round(time.time() - started_at, 1),
+                'socket': SOCKET_PATH,
+                'log': _server_log_path(),
+                'updated': time.time(),
+            }
+
+    def write_status():
+        snap = status_snapshot()
+        path = _server_status_path()
+        try:
+            tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(snap, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    # Bind the socket BEFORE touching the serial port: clients can connect
+    # immediately and see "reconnecting" instead of waiting for a COM open.
     if os.path.exists(SOCKET_PATH):
-        os.unlink(SOCKET_PATH)
+        try:
+            os.unlink(SOCKET_PATH)
+        except OSError:
+            pass
     os.makedirs(os.path.dirname(SOCKET_PATH), exist_ok=True)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(SOCKET_PATH)
-    srv.listen(8)
-    print(f"✅ server ready on {SOCKET_PATH} "
-          f"({tool.port} @ {tool.baudrate})", flush=True)
+    try:
+        srv.bind(SOCKET_PATH)
+        srv.listen(16)
+    except Exception as e:
+        log(f"❌ cannot bind {SOCKET_PATH}: {e}")
+        tool.last_error = f'无法绑定 socket: {e}'
+        write_status()
+        return 1
 
-    # serial-health watchdog: probe every 60s; restart session if dead
-    def watchdog():
-        while True:
-            time.sleep(60)
-            if not tool._session_alive():
-                print("🔁 server: session dead, restarting...", flush=True)
+    log(f"server ready: socket={SOCKET_PATH} serial={tool.port} @ {tool.baudrate}")
+    write_status()
+
+    def supervisor():
+        """Keep the serial session healthy: probe every PING_INTERVAL and
+        reopen the port with exponential backoff when it goes away."""
+        backoff = 1.0
+        while not stop_event.is_set():
+            try:
+                if tool.serial_state == 'connected' and tool._session_alive():
+                    with serial_lock:
+                        ok = tool.session_ping(timeout=5)
+                    if ok:
+                        backoff = 1.0
+                        stop_event.wait(PING_INTERVAL)
+                        continue
+                    log(f"serial probe failed: {tool.last_error}")
+                    write_status()
+                # not connected -> one reconnect attempt at a time
+                with serial_lock:
+                    if stop_event.is_set():
+                        break
+                    if tool.serial_state == 'connected' and tool._session_alive():
+                        continue
+                    attempt = tool.reconnect_attempts + 1
+                    initial = not tool._ever_connected
+                    if attempt == 1 or attempt % 10 == 1:
+                        log(f"{'connecting' if initial else 'reconnecting'} "
+                            f"{tool.port} (attempt {attempt})...")
+                    ok = tool.reconnect_once()
+                if ok:
+                    log(f"✅ serial "
+                        f"{'connected' if initial else 'reconnected'}: "
+                        f"{tool.port} @ {tool.baudrate}")
+                    backoff = 1.0
+                    write_status()
+                    stop_event.wait(2)
+                else:
+                    if attempt == 1 or attempt % 10 == 0:
+                        log(f"⚠️ reconnect failed (attempt {attempt}): "
+                            f"{tool.last_error}")
+                    write_status()
+                    stop_event.wait(backoff)
+                    backoff = min(backoff * 2, 5.0)
+            except Exception as e:
+                log(f"supervisor error: {e}")
+                stop_event.wait(2)
+
+    threading.Thread(target=supervisor, daemon=True).start()
+
+    def disconnected_results(commands):
+        reason = tool.last_error or '串口未连接'
+        msg = (f"❌ 串口未连接（{tool.port}）: {reason}\n"
+               "   服务器正在后台自动重连；稍后重试，或输入 reconnect 查看/触发重连")
+        return [{'command': c, 'ok': False, 'output': msg,
+                 'error': 'disconnected'} for c in commands]
+
+    def maybe_recover(results) -> bool:
+        """If the batch hit a lost serial port, wait for recovery briefly."""
+        lost = any(r.get('error') in ('serial_closed', 'session_unresponsive')
+                   for r in results)
+        if not lost:
+            return False
+        with serial_lock:
+            if tool.serial_state != 'connected' or not tool._session_alive():
+                tool.reconnect(timeout=REQUEST_RECONNECT_WAIT, announce=False)
+        write_status()
+        return tool.serial_state == 'connected' and tool._session_alive()
+
+    def send(conn, payload):
+        conn.sendall((json.dumps(payload, ensure_ascii=False) + '\n')
+                     .encode('utf-8'))
+
+    def handle(conn):
+        try:
+            conn.settimeout(120)
+            buf = b''
+            while b'\n' not in buf:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    return
+                buf += chunk
+            req = json.loads(buf.split(b'\n')[0].decode('utf-8',
+                                                        errors='replace'))
+            commands = req.get('commands', [])
+            if not isinstance(commands, list):
+                commands = []
+            status = status_snapshot()
+
+            if commands == ['__WSLSERVER_STOP__']:
+                stop_event.set()
+                send(conn, {'results': [{'command': '__WSLSERVER_STOP__',
+                                         'ok': True, 'output': 'stopping'}],
+                            'status': status})
+                conn.close()
                 tool.stop_session()
-                tool.start_session()
-    threading.Thread(target=watchdog, daemon=True).start()
+                try:
+                    os.unlink(SOCKET_PATH)
+                except Exception:
+                    pass
+                tool.serial_state = 'disconnected'
+                tool.last_error = 'server stopped'
+                write_status()
+                log("🛑 server stopped by request")
+                os._exit(0)
+
+            if commands == ['__WSLSERVER_STATUS__']:
+                send(conn, {'results': [{'command': '__WSLSERVER_STATUS__',
+                                         'ok': True, 'output': ''}],
+                            'status': status})
+                return
+
+            if commands == ['__WSLSERVER_RECONNECT__']:
+                log("manual reconnect requested")
+                with serial_lock:
+                    tool.stop_session()
+                    tool.serial_state = 'reconnecting'
+                    tool.reconnect_attempts = 0
+                    ok = tool.reconnect(timeout=10, announce=False)
+                write_status()
+                if ok:
+                    out = f"✅ 串口已重新连接 ({tool.port} @ {tool.baudrate})"
+                else:
+                    out = f"❌ 重连失败: {tool.last_error}"
+                send(conn, {'results': [{'command': '__WSLSERVER_RECONNECT__',
+                                         'ok': ok, 'output': out}],
+                            'status': status_snapshot()})
+                return
+
+            timeout = req.get('timeout', 60)
+            try:
+                timeout = float(timeout)
+            except (TypeError, ValueError):
+                timeout = 60.0
+            timeout = max(1.0, min(timeout, 300.0))
+
+            # one quick attempt if we happen to be disconnected; do not make
+            # the client wait the full reconnect window just to be told "down"
+            if tool.serial_state != 'connected' or not tool._session_alive():
+                with serial_lock:
+                    if (tool.serial_state != 'connected' or
+                            not tool._session_alive()):
+                        tool.reconnect_once()
+                write_status()
+
+            if tool.serial_state == 'connected' and tool._session_alive():
+                with serial_lock:
+                    results = tool.execute_batch(commands,
+                                                 per_cmd_timeout=timeout,
+                                                 fail_fast=False)
+                if maybe_recover(results):
+                    # retry only the commands that failed, never re-run
+                    # commands that already succeeded (avoid side effects)
+                    retry = [(i, c) for i, (c, r) in
+                             enumerate(zip(commands, results))
+                             if not r.get('ok')]
+                    if retry:
+                        with serial_lock:
+                            retried = tool.execute_batch(
+                                [c for _, c in retry],
+                                per_cmd_timeout=timeout, fail_fast=False)
+                        for (idx, _), new_result in zip(retry, retried):
+                            results[idx] = new_result
+            else:
+                results = disconnected_results(commands)
+
+            send(conn, {'results': results, 'status': status_snapshot()})
+        except Exception as e:
+            try:
+                send(conn, {'results': [{'command': '', 'ok': False,
+                                         'output': f'server error: {e}',
+                                         'error': 'server_error'}],
+                            'status': status_snapshot()})
+            except Exception:
+                pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     try:
-        while True:
-            conn, _ = srv.accept()
-            def handle(conn=conn):
-                try:
-                    conn.settimeout(120)
-                    buf = b''
-                    while b'\n' not in buf:
-                        chunk = conn.recv(65536)
-                        if not chunk:
-                            return
-                        buf += chunk
-                    req = json.loads(buf.split(b'\n')[0].decode('utf-8',
-                                                                errors='replace'))
-                    commands = req.get('commands', [])
-                    if commands == ['__WSLSERVER_STOP__']:
-                        conn.sendall((json.dumps({'results': [
-                            {'command': '__WSLSERVER_STOP__', 'ok': True,
-                             'output': 'stopping'}]}) + '\n').encode('utf-8'))
-                        conn.close()
-                        # deterministic shutdown: clean up serial + socket,
-                        # then hard-exit (SIGINT from a worker thread is not
-                        # reliably delivered to the accept() loop)
-                        try:
-                            tool.stop_session()
-                        except Exception:
-                            pass
-                        try:
-                            os.unlink(SOCKET_PATH)
-                        except Exception:
-                            pass
-                        print("🛑 server stopped by request", flush=True)
-                        os._exit(0)
-                    timeout = req.get('timeout', 60)
-                    with serial_lock:
-                        results = tool.execute_batch(commands,
-                                                     per_cmd_timeout=timeout,
-                                                     fail_fast=False)
-                    conn.sendall((json.dumps({'results': results}) + '\n')
-                                 .encode('utf-8'))
-                except Exception as e:
-                    try:
-                        conn.sendall((json.dumps(
-                            {'results': [{'command': '', 'ok': False,
-                                          'output': f'server error: {e}'}]})
-                            + '\n').encode('utf-8'))
-                    except Exception:
-                        pass
-                finally:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-            threading.Thread(target=handle, daemon=True).start()
+        while not stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                break
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
     except KeyboardInterrupt:
         pass
     finally:
+        stop_event.set()
         tool.stop_session()
+        tool.serial_state = 'disconnected'
+        tool.last_error = 'server stopped'
         try:
             os.unlink(SOCKET_PATH)
         except Exception:
             pass
+        write_status()
+        log("server stopped")
+        if log_fp is not None:
+            try:
+                log_fp.close()
+            except Exception:
+                pass
     return 0
 
 
@@ -1017,7 +2191,7 @@ Configuration:
   Edit config manually: vim ~/.wsl-serial/config.ini
         """
     )
-    
+
     parser.add_argument('-d', '--detect', action='store_true', help='Detect available COM ports')
     parser.add_argument('--connect', action='store_true', help='Connect to device')
     parser.add_argument('-p', '--port', help='COM port (overrides config)')
@@ -1027,15 +2201,22 @@ Configuration:
     parser.add_argument('-f', '--batch-file', help='Batch mode: execute commands from file (one per line) in a single connection')
     parser.add_argument('--batch-json', action='store_true', help='With -f: output results as JSON')
     parser.add_argument('-q', '--quiet', action='store_true', help='Suppress banner/progress output (useful with --batch-json)')
+    parser.add_argument('--json', action='store_true', help='Output results as JSON (AI-friendly format with exit code)')
+    parser.add_argument('--force-release-port', metavar='PORT', help='Force release a COM port by killing processes holding it (Windows PowerShell)')
     parser.add_argument('--server', action='store_true', help='Run the serial server in the FOREGROUND (debugging)')
     parser.add_argument('--server-start', action='store_true', help='Start the serial server as a background daemon (returns once ready)')
     parser.add_argument('--no-server', action='store_true', help='Do not use/connect the server; run inline (legacy mode)')
     parser.add_argument('--server-status', action='store_true', help='Check whether the serial server is running')
+    parser.add_argument('--server-health', action='store_true', help='Comprehensive health check: socket, response, port status')
     parser.add_argument('--server-stop', action='store_true', help='Stop the running serial server')
     parser.add_argument('-i', '--interactive', action='store_true', help='Interactive mode')
     parser.add_argument('--config', help='Custom config file path (default: ~/.wsl-serial/config.ini)')
-    
+
     args = parser.parse_args()
+
+    # JSON mode implies quiet mode (suppress all banners)
+    if args.json:
+        args.quiet = True
 
     quiet = args.quiet
 
@@ -1052,34 +2233,185 @@ Configuration:
         if args.server:
             return run_server()
         if getattr(args, 'server_start', False):
-            # background daemon: detach and wait until socket is ready
-            if _socket_alive():
-                print("✅ server already running "
-                      f"({SOCKET_PATH})")
+            # background daemon: detach and wait until the socket is ready
+            if _socket_alive() and _server_status(timeout=2) is not None:
+                st = _server_status(timeout=2)
+                print(f"✅ server already running ({SOCKET_PATH})")
+                if st:
+                    print(f"   {st.get('port')} @ {st.get('baud')} — "
+                          f"{_state_text(st.get('state'))}")
                 return 0
-            ok = _spawn_server()
-            print("✅ server started (background)"
-                  if ok else
-                  "❌ server failed to start within "
-                  f"{SERVER_START_TIMEOUT}s (device connected?)")
+            if _socket_alive():
+                print("⚠️ 服务器 socket 存在但无响应，正在重启...")
+                ok = _restart_server()
+            else:
+                ok = _spawn_server()
+            if ok:
+                print("✅ server started (background)")
+                st = _server_status()
+                if st and st.get('state') != 'connected':
+                    print(f"⏳ 串口{_state_text(st.get('state'))}"
+                          f"（{st.get('port')}）："
+                          f"{st.get('last_error') or '正在打开串口...'}")
+                    print("   服务器会在后台自动重连；"
+                          "查看状态: wsl-serial --server-status")
+            else:
+                print(f"❌ server failed to start within "
+                      f"{SERVER_START_TIMEOUT:.0f}s")
             return 0 if ok else 1
         if args.server_status:
             alive = _socket_alive()
-            print(f"serial server: {'🟢 running' if alive else '🔴 not running'}"
-                  f"  (socket: {SOCKET_PATH})")
-            return 0 if alive else 1
+            if not alive:
+                print(f"serial server: 🔴 not running  (socket: {SOCKET_PATH})")
+                return 1
+            st = _server_status(timeout=3)
+            if st is None:
+                print(f"serial server: 🟡 socket alive but not responding "
+                      f"({SOCKET_PATH})")
+                print(f"   原因: {_LAST_CLIENT_ERROR or 'unknown'}")
+                return 1
+            state = st.get('state')
+            icon = '🟢' if state == 'connected' else '🟡'
+            print(f"serial server: {icon} running (PID {st.get('pid')})")
+            print(f"  socket: {SOCKET_PATH}")
+            print(f"  serial: {st.get('port')} @ {st.get('baud')} — "
+                  f"{_state_text(state)}")
+            if st.get('last_error'):
+                print(f"  last error: {st.get('last_error')}")
+            if st.get('reconnect_attempts'):
+                print(f"  reconnect attempts: {st.get('reconnect_attempts')}")
+            if st.get('reconnects_total'):
+                last = st.get('last_reconnect_at')
+                when = (time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(last))
+                        if last else 'unknown')
+                print(f"  auto-reconnected: {st.get('reconnects_total')} "
+                      f"time(s), last: {when}")
+            return 0
+        if args.server_health:
+            print("🏥 Serial Server Health Check")
+            print("=" * 40)
+            port = tool.config.get('DEFAULT', 'port')
+            baudrate = tool.config.getint('DEFAULT', 'baudrate')
+
+            socket_ok = _socket_alive()
+            print(f"{'✅' if socket_ok else '❌'} Socket: "
+                  f"{'alive' if socket_ok else 'not alive'}")
+            if socket_ok:
+                print(f"   Path: {SOCKET_PATH}")
+
+            st = _server_status(timeout=3) if socket_ok else None
+            serial_ok = False
+            response_ok = False
+            if socket_ok and st is None:
+                print("❌ Server status: no response")
+                print(f"   Error: {_LAST_CLIENT_ERROR or 'unknown'}")
+            elif st:
+                print(f"✅ Server: PID {st.get('pid')}, "
+                      f"uptime {st.get('uptime')}s")
+                print(f"🔌 Serial: {st.get('port')} @ {st.get('baud')}")
+                state = st.get('state')
+                if state == 'connected':
+                    print(f"✅ Serial connection: connected"
+                          f" ({st.get('connected_for')}s)")
+                    if st.get('reconnects_total'):
+                        print(f"   Auto-reconnected: "
+                              f"{st.get('reconnects_total')} time(s)")
+                    serial_ok = True
+                else:
+                    print(f"❌ Serial connection: {_state_text(state)}")
+                    print(f"   Last error: {st.get('last_error') or 'unknown'}")
+                    print(f"   Reconnect attempts: "
+                          f"{st.get('reconnect_attempts')}")
+                if serial_ok:
+                    print("📡 Testing command round-trip (echo health-check)...")
+                    test_result = _client_request(['echo health-check'],
+                                                  timeout=10)
+                    out = ((test_result[0].get('output') or '').strip()
+                           if test_result else '')
+                    if test_result and test_result[0].get('ok') and out:
+                        print("✅ Server/device response: OK")
+                        print(f"   Output: {out[:80]}")
+                        response_ok = True
+                    else:
+                        print("❌ Server/device response: FAILED")
+                        if not test_result:
+                            print(f"   Error: "
+                                  f"{_LAST_CLIENT_ERROR or 'no response'}")
+                        elif not test_result[0].get('ok'):
+                            print(f"   Error: {test_result[0].get('output')}")
+                        else:
+                            print("   Error: 串口已打开但设备无回显"
+                                  "（设备 shell 未启动/已挂起）")
+            else:
+                # server down: is the port free (i.e. can a new server start)?
+                status = tool.test_connection(port, baudrate)
+                if status == 'SUCCESS':
+                    print(f"✅ Port {port}: available (server not running)")
+                else:
+                    print(f"❌ Port {port}: {tool._human_error(status)}")
+
+            print(f"🔍 Server processes: "
+                  f"{', '.join(map(str, _find_server_pids())) or 'none'}")
+            print(f"📄 Log: {_server_log_path()}")
+
+            overall_ok = bool(socket_ok and st and serial_ok and response_ok)
+            print("=" * 40)
+            print(f"Overall: {'✅ HEALTHY' if overall_ok else '❌ UNHEALTHY'}")
+            if not overall_ok:
+                print("\n💡 Troubleshooting:")
+                if not socket_ok:
+                    print("   - Server not running: wsl-serial --server-start")
+                elif st is None:
+                    print("   - Server unresponsive: wsl-serial --server-stop "
+                          "&& wsl-serial --server-start")
+                    print(f"   - See log: {_server_log_path()}")
+                elif not serial_ok:
+                    print("   - 服务器仍在运行并自动重连；检查设备是否接入、"
+                          "端口号是否正确: wsl-serial -d")
+                    print("   - 手动触发重连: 在交互模式输入 reconnect")
+                    print("   - 串口被占用时可运行: wsl-serial "
+                          f"--force-release-port {st.get('port')}")
+                elif not response_ok:
+                    print("   - 串口已打开但设备 shell 无响应：板子可能未启动/已挂起")
+                    print("   - 重启板子后输入 reconnect")
+            return 0 if overall_ok else 1
+        if args.force_release_port:
+            port = args.force_release_port or args.port or tool.config.get('DEFAULT', 'port')
+            print(f"🔓 Attempting to force release port {port}...")
+            result = force_release_port(port)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                if result['success']:
+                    print(f"✅ Successfully released port {port}")
+                    if result['killed_processes']:
+                        print(f"   Killed processes: {len(result['killed_processes'])}")
+                        for proc in result['killed_processes']:
+                            print(f"   - PID {proc['pid']}: {proc['name']}")
+                else:
+                    print(f"❌ Failed to release port: {result['error']}")
+            return 0 if result['success'] else 1
         if args.server_stop:
-            results = _client_request([ '__WSLSERVER_STOP__' ], timeout=5) \
-                if _socket_alive() else None
-            # graceful stop via special command; server treats it as quit
-            if results is None:
-                # brute force: find and kill server processes
-                subprocess.run(['pkill', '-f', 'wsl_serial.py --server'],
-                               capture_output=True)
-            import time as _t
-            _t.sleep(1)
-            print("server stopped" if not _socket_alive() else
-                  "server still running (pkill failed?)")
+            # graceful stop via the socket protocol first
+            if _socket_alive():
+                _client_request(['__WSLSERVER_STOP__'], timeout=5)
+                for _ in range(30):
+                    if not _socket_alive():
+                        break
+                    time.sleep(0.1)
+            # fall back to stopping our server processes (never clients)
+            pids = _stop_server_processes()
+            try:
+                if os.path.exists(SOCKET_PATH):
+                    os.unlink(SOCKET_PATH)
+            except OSError:
+                pass
+            still = _find_server_pids()
+            if still:
+                print(f"❌ server still running (PID "
+                      f"{', '.join(map(str, still))})")
+                return 1
+            print("✅ server stopped")
             return 0
 
         info("🚀 WSL Serial Debug Tool v2.0")
@@ -1098,13 +2430,41 @@ Configuration:
         # Connect for other operations
         server_mode = False
         if args.command or args.interactive or args.connect or args.batch_file:
-            use_server = (not args.no_server and not args.interactive
-                          and not args.port and not args.baudrate)
+            # Auto server mode: only skip if explicitly disabled or custom
+            # port/baudrate were given on the command line.
+            use_server = (not args.no_server and not args.port and
+                          not args.baudrate)
             if use_server:
-                # client mode: server holds the port (auto-start if needed)
-                if not _socket_alive() and not _spawn_server():
-                    info("💡 server unavailable, falling back to inline mode")
-                    use_server = False
+                if _socket_alive():
+                    st = _server_status(timeout=2)
+                    if st is None:
+                        print("⚠️ 服务器 socket 存在但无响应，正在重启服务器...")
+                        if not _restart_server():
+                            print("❌ 服务器重启失败，回退到本地模式")
+                            use_server = False
+                    else:
+                        info(f"📡 Using existing server (socket: {SOCKET_PATH})")
+                else:
+                    info("🚀 Starting serial server...")
+                    if not _spawn_server():
+                        print("❌ 服务器启动失败，回退到本地模式")
+                        use_server = False
+                    else:
+                        info("✅ Server started successfully")
+
+                if use_server:
+                    info("📡 Server mode active")
+                    st = _server_status(timeout=3)
+                    if st:
+                        if st.get('state') == 'connected':
+                            info(f"🔌 {st.get('port')} @ {st.get('baud')} "
+                                 "connected")
+                        else:
+                            print(f"⏳ {st.get('port')} @ {st.get('baud')} "
+                                  f"{_state_text(st.get('state'))}: "
+                                  f"{st.get('last_error') or '正在打开串口'}")
+                            print("   🔄 服务器会在后台自动重连；"
+                                  "交互模式输入 status 查看详情")
             if use_server:
                 pass  # client path: no local connect needed
             elif not tool.connect(args.port, args.baudrate):
@@ -1124,10 +2484,10 @@ Configuration:
                 print("❌ Batch file is empty")
                 return 1
             if server_mode:
-                results = _client_request(
-                    commands, timeout=20 + 10 * len(commands)) or []
-                if not results:
-                    print("❌ server request failed")
+                results = _client_request(commands, timeout=30)
+                if results is None:
+                    print(f"❌ server request failed: "
+                          f"{_LAST_CLIENT_ERROR or 'unknown'}")
                     return 1
                 ok_all = all(r['ok'] for r in results)
                 if not ok_all and not args.no_fail_fast:
@@ -1149,51 +2509,107 @@ Configuration:
         # Execute command(s)
         if args.command:
             if server_mode:
-                results = _client_request(args.command, timeout=90) or []
-                if not results:
-                    print("❌ server request failed")
+                results = _client_request(args.command, timeout=30)
+                if results is None:
+                    err = _LAST_CLIENT_ERROR or 'server request failed'
+                    if args.json:
+                        print(json.dumps({'success': False, 'exit_code': 1,
+                                          'error': err},
+                                         ensure_ascii=False, indent=2))
+                    else:
+                        print(f"❌ {err}")
                     return 1
-                for r in results:
-                    status = '✅' if r['ok'] else '❌'
-                    if not args.quiet:
-                        print(f"\n{status} $ {r['command']}")
-                    print(r['output'])
+                if args.json:
+                    # AI-friendly JSON output with exit code
+                    output = {
+                        'success': all(r['ok'] for r in results),
+                        'exit_code': 0 if all(r['ok'] for r in results) else 1,
+                        'results': results
+                    }
+                    print(json.dumps(output, ensure_ascii=False, indent=2))
+                else:
+                    for r in results:
+                        status = '✅' if r['ok'] else '❌'
+                        if not args.quiet:
+                            print(f"\n{status} $ {r['command']}")
+                        print(r['output'])
                 return 0 if all(r['ok'] for r in results) else 1
             if len(args.command) == 1:
                 info(f"📤 Executing: {args.command[0]}")
                 result = tool.execute_command(args.command[0])
-                info("📥 Result:")
-                print(result)
+                if args.json:
+                    # AI-friendly JSON output
+                    error = None
+                    ok = True
+                    if result is None or str(result).startswith('Error'):
+                        ok = False
+                        error = result
+                    output = {
+                        'success': ok,
+                        'exit_code': 0 if ok else 1,
+                        'command': args.command[0],
+                        'output': result if ok else None,
+                        'error': error
+                    }
+                    print(json.dumps(output, ensure_ascii=False, indent=2))
+                    return 0 if ok else 1
+                else:
+                    info("📥 Result:")
+                    print(result)
+                    return 0 if result and not str(result).startswith('Error') else 1
             else:
                 info(f"📤 Batch: {len(args.command)} command(s), resident session")
                 results = tool.execute_batch(args.command,
                                               fail_fast=not args.no_fail_fast)
-                for r in results:
-                    status = '✅' if r['ok'] else '❌'
-                    if not args.quiet:
-                        print(f"\n{status} $ {r['command']}")
-                    print(r['output'])
+                if args.json:
+                    output = {
+                        'success': all(r['ok'] for r in results),
+                        'exit_code': 0 if all(r['ok'] for r in results) else 1,
+                        'results': results
+                    }
+                    print(json.dumps(output, ensure_ascii=False, indent=2))
+                else:
+                    for r in results:
+                        status = '✅' if r['ok'] else '❌'
+                        if not args.quiet:
+                            print(f"\n{status} $ {r['command']}")
+                        print(r['output'])
                 if not all(r['ok'] for r in results):
                     return 1
-        
+
         # Interactive mode
         elif args.interactive:
-            tool.interactive_mode()
-        
+            tool.interactive_mode(server_mode=server_mode)
+
         # Just connect and show status
         elif args.connect:
+            if server_mode:
+                print("⏳ 等待串口连接（最多 15 秒）...")
+                st = _wait_connected(timeout=15) or _server_status(timeout=3)
+                if st and st.get('state') == 'connected':
+                    print(f"🎉 串口已连接: {st.get('port')} @ {st.get('baud')}")
+                    return 0
+                if st:
+                    print(f"❌ 串口未连接: "
+                          f"{st.get('last_error') or st.get('state')}")
+                    print("   服务器仍在后台自动重连；稍后用 "
+                          "'wsl-serial --server-status' 查看")
+                else:
+                    print(f"❌ 无法获取服务器状态: "
+                          f"{_LAST_CLIENT_ERROR or 'unknown'}")
+                return 1
             print("🎉 Connection successful!")
-            
+
         # Default: show help
         else:
             parser.print_help()
-    
+
     except KeyboardInterrupt:
         print("\n\n👋 Interrupted by user")
-    
+
     finally:
         tool.cleanup()
-    
+
     return 0
 
 

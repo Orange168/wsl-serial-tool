@@ -7,6 +7,8 @@ A simple and fast serial communication tool for WSL (Windows Subsystem for Linux
 - 🔍 Auto port detection
 - ⚡ Fast command execution (1-2 seconds)
 - 🎮 Interactive mode
+- 🔁 Long-lived connection with automatic reconnect (port unplug / board reboot / server crash)
+- 🩺 Clear connect-failure reasons (port busy / missing / PowerShell timeout)
 - 📱 Android debugging optimized
 - ⚙️ Global configuration
 
@@ -78,6 +80,53 @@ wsl-serial -i
 wsl-serial -c "ps -A"
 ```
 
+## Long-lived Sessions & Auto-Reconnect
+
+The serial port is owned by a background server, so the port stays open between
+commands and PowerShell does not restart for every command.
+
+- The server probes the port every few seconds (without writing to the device).
+- If the port closes (device unplugged, board re-enumerated/rebooted), the server
+  logs the reason, reports it to clients, and reopens the port with backoff until
+  the device comes back.
+- If the server process itself dies, the next command starts a new one
+  automatically (a stale socket is cleaned up).
+- Commands issued while disconnected fail with an explicit message instead of
+  returning `[SERIAL_ERROR] ...` as if it were command output.
+
+Useful commands:
+
+```bash
+wsl-serial --server-status     # socket + serial state + last error + attempts
+wsl-serial --server-health     # full health check (exit 0 = healthy)
+wsl-serial --server-start      # start daemon (returns immediately)
+wsl-serial --server-stop       # stop the daemon for this user
+```
+
+Inside interactive mode (`si` / `wsl-serial -i`):
+
+```
+status       # connection state, last error, reconnect attempts/count
+reconnect    # force a reopen now (after a board reboot or USB re-plug)
+quit         # exit
+```
+
+`status` also reports how many times the port has been reopened since the
+server started and when it last happened, which makes recurring cable/board
+problems easy to spot.
+
+If a command is running when the port disappears, the client waits a few seconds
+for an automatic reconnect and retries the failed command. If the device is still
+gone, it prints a clear error and the server keeps retrying in the background.
+
+### Tests
+
+No hardware is needed for the stability tests (they use a fake PowerShell):
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
 ## Configuration
 
 Configuration file: `~/.wsl-serial/config.ini` (auto-created)
@@ -142,9 +191,14 @@ The installation script should handle this automatically. If not:
 - Verify the port appears in Device Manager
 
 **Connection failed?**
-- Verify COM port number: `serial -d`
+- Verify COM port number: `wsl-serial -d`
 - Check baud rate (1500000 for Android, 115200 for embedded systems)
 - Close other programs using the serial port
+- Inspect the reason: `wsl-serial --server-health` (shows the last serial error
+  and reconnect attempts)
+- See the server log: `~/.wsl-serial/server.log`
+- The server keeps retrying in the background; run `wsl-serial -i` and type
+  `status` / `reconnect`
 
 **Permission denied?**
 - Run as administrator in Windows
