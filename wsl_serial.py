@@ -600,6 +600,64 @@ while ($true) {
     if ($null -eq $line -or $line -eq "") { continue }
     $parts = $line.Split("`t")
     if ($parts.Count -lt 2) { continue }
+    if ($parts[0] -eq "__WSLSTREAM__") {
+        try {
+            $scmd = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[1]))
+        } catch {
+            [Console]::Out.WriteLine("E STREAM_END")
+            [Console]::Out.Flush()
+            continue
+        }
+        # cancel any command left running by a previous timeout, then start
+        try { $port.Write([char]3) } catch {}
+        Start-Sleep -Milliseconds 150
+        try { $port.DiscardInBuffer() } catch {}
+        $port.WriteLine($scmd)
+        $interrupted = $false
+        $quiet = 0
+        $tail = ""
+        while ($true) {
+            while ($true) {
+                $pending = Poll-Line
+                if ($null -eq $pending -or $pending -eq "") { break }
+                if ($pending -eq "__WSLINT__") {
+                    try { $port.Write([char]3) } catch {}
+                    $interrupted = $true
+                } elseif ($pending -eq "__WSLRESTORE__") {
+                    Restore-Echo
+                } elseif ($pending -eq "QUIT" -or $pending -eq "__WSL_EOF__") {
+                    try { $port.Write([char]3) } catch {}
+                    Restore-Echo
+                    try { $port.Close() } catch {}
+                    exit 0
+                } elseif ($pending -eq "__WSLPING__") {
+                    [void](Handle-Control $pending)
+                }
+            }
+            if ($port.BytesToRead -gt 0) {
+                $chunk = $port.ReadExisting()
+                if ($chunk.Length -gt 0) {
+                    $tail = $tail + $chunk
+                    if ($tail.Length -gt 600) { $tail = $tail.Substring($tail.Length - 600) }
+                    $sb64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($chunk))
+                    [Console]::Out.WriteLine("S " + $sb64)
+                    [Console]::Out.Flush()
+                    $quiet = 0
+                }
+            } else {
+                $quiet++
+            }
+            if ($interrupted -and $quiet -ge 8) { break }
+            if (-not $interrupted -and $quiet -ge 12 -and
+                $tail -match "(?m)(?:^|\r?\n)(?:\d+\|)?[A-Za-z0-9_.@-]+:/[^\r\n]*[#$]\s*$") {
+                break
+            }
+            Start-Sleep -Milliseconds 80
+        }
+        [Console]::Out.WriteLine("E STREAM_END")
+        [Console]::Out.Flush()
+        continue
+    }
     $marker = $parts[0]
     try {
         $cmd = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[1]))
@@ -783,12 +841,16 @@ try { $port.Close() } catch {}
         # seed the prompt/cwd (also verifies the session is usable after the
         # async stdin switch); failure must not fail the connection
         self.device_prompt = None
-        try:
-            probe = self._session_execute('pwd', timeout=5)
-            if probe is not None and probe.get('ok'):
-                self._finish_response(probe['output'], 'pwd', probe['marker'])
-        except Exception:
-            pass
+        for _ in range(2):
+            try:
+                probe = self._session_execute('pwd', timeout=5)
+                if probe is not None and probe.get('ok'):
+                    self._finish_response(probe['output'], 'pwd',
+                                          probe['marker'])
+                    break
+            except Exception:
+                pass
+            time.sleep(0.25)
         return True
 
     def _session_alive(self) -> bool:
@@ -827,6 +889,8 @@ try { $port.Close() } catch {}
                 return ('R', line[2:])
             if line.startswith('P '):
                 return ('P', line[2:].strip())
+            if line.startswith('S '):
+                return ('S', line[2:].strip())
             if line.startswith('E CLOSED'):
                 return ('CLOSED', self._decode_b64_text(line[len('E CLOSED'):]))
             if line.startswith('E '):
@@ -874,6 +938,8 @@ try { $port.Close() } catch {}
                 # 'P' replies are only expected for probes; ignore here
         except _queue.Empty:
             self.last_error = '串口会话响应超时'
+            # do not leave a possibly long-running device command alive
+            self.send_interrupt()
             return None
         except EOFError:
             self.last_error = '常驻串口会话已退出'
@@ -1002,6 +1068,86 @@ try { $port.Close() } catch {}
         except Exception as e:
             self.last_error = f'发送中断失败: {e}'
             return False
+
+    def stream_command(self, command: str, on_chunk, stop_event=None) -> bool:
+        """Run a real-time device command and forward serial chunks.
+
+        The resident session emits ``S <b64>`` chunks and finally
+        ``E STREAM_END``. Ctrl-C handling is done by the server interrupt
+        handler (or by _read_protocol_line in local mode)."""
+        if (not self.is_connected or self.serial_state != 'connected' or
+                not self._session_alive() or self._proc is None):
+            return False
+        payload = base64.b64encode(command.encode('utf-8')).decode('ascii')
+        try:
+            with self._io_lock:
+                self._proc.stdin.write(f"__WSLSTREAM__\t{payload}\n")
+                self._proc.stdin.flush()
+        except Exception as e:
+            self.last_error = f'实时命令发送失败: {e}'
+            return False
+
+        tail = ''
+        drain_deadline = None
+        while True:
+            try:
+                kind, value = self._read_protocol_line(time.time() + 1.0)
+            except _queue.Empty:
+                if stop_event is not None and stop_event.is_set():
+                    if drain_deadline is None:
+                        self.send_interrupt()
+                        drain_deadline = time.time() + 4
+                        continue
+                    if time.time() > drain_deadline:
+                        return False
+                continue
+            except EOFError:
+                self.last_error = '常驻串口会话已退出'
+                return False
+            except Exception as e:
+                self.last_error = f'实时命令异常: {e}'
+                return False
+
+            if kind == 'S':
+                try:
+                    data = base64.b64decode(value).decode('utf-8',
+                                                          errors='replace')
+                except Exception:
+                    continue
+                tail = (tail + data)[-600:]
+                try:
+                    on_chunk(data)
+                except Exception:
+                    if stop_event is not None:
+                        stop_event.set()
+                    self.send_interrupt()
+                    if drain_deadline is None:
+                        drain_deadline = time.time() + 4
+                    continue
+                if stop_event is not None and stop_event.is_set():
+                    if drain_deadline is None:
+                        self.send_interrupt()
+                        drain_deadline = time.time() + 4
+                continue
+            if kind == 'CLOSED':
+                self._mark_serial_lost(value)
+                return False
+            if kind == 'E':
+                if value.startswith('STREAM_END'):
+                    # last prompt is at the end of the streamed tail
+                    for line in reversed(tail.replace('\r\n', '\n')
+                                         .replace('\r', '\n').split('\n')):
+                        if self._looks_like_device_prompt(line):
+                            prompt, cwd = self._extract_prompt(line)
+                            if prompt:
+                                self.device_prompt = prompt
+                            if cwd:
+                                self.device_cwd = cwd
+                            break
+                    return True
+                self.last_error = value
+                return False
+            # ignore P/unknown lines
 
     def reconnect_once(self) -> bool:
         """Stop the old resident session and open a fresh one (one attempt)."""
@@ -1469,8 +1615,99 @@ try {{
             s = 'ls --color=always' + s[2:]
         return s
 
+    _LOGCAT_RE = re.compile(
+        r'^(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+)\s+(\d+)\s+(\d+)\s+'
+        r'([VDIWEF])\s+([^:]+):(.*)$')
+    _LOGCAT_TIME_RE = re.compile(
+        r'^(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+)\s+([VDIWEF])/'
+        r'([^(]+)\(\s*(\d+)\):(.*)$')
+    _KERNEL_RE = re.compile(r'^(\[\s*\d+\.\d+\])\s*(.*)$')
+    _ERR_RE = re.compile(
+        r'\b(?:error|err|fail(?:ed|ure)?|panic|oops|bug|denied|timeout|'
+        r'timed out|crash|fatal|exception|reset)\b', re.I)
+    _WARN_RE = re.compile(r'\b(?:warn(?:ing)?|deprecated)\b', re.I)
+
+    @staticmethod
+    def _looks_like_device_prompt(text: str) -> bool:
+        s = re.sub(r'\x1b\[[0-9;?]*[ -/]*[@-~]', '', text or '').strip()
+        if s in ('#', '$'):
+            return True
+        return bool(re.match(
+            r'^(?:\d+\|)?(?:[A-Za-z0-9_.@-]+:)?/[^\s]*\s*[#$]$', s))
+
+    def _format_output(self, text: str) -> str:
+        """Interactive-only log highlighting: Android logcat levels and
+        kernel/dmesg errors. Returns text unchanged when color is off or the
+        line is not a recognized log format."""
+        if not self.color_enabled or not text:
+            return text
+        level_color = {'V': '2;37', 'D': '36', 'I': '32',
+                       'W': '33', 'E': '1;31', 'F': '1;35'}
+        out = []
+        for line in text.splitlines(keepends=True):
+            body = line.rstrip('\r\n')
+            nl = line[len(body):] if line != body else '\n'
+            if not body:
+                out.append(line)
+                continue
+            # already coloured by the device (e.g. ls/logcat with ANSI)
+            if '\x1b[' in body:
+                out.append(line)
+                continue
+            m = self._LOGCAT_RE.match(body)
+            if m:
+                ts, pid, tid, level, tag, msg = m.groups()
+                colored = (f"\x1b[2m{ts}\x1b[0m"
+                           f"{body[len(ts):m.start(4)]}"
+                           f"\x1b[{level_color.get(level, '0')}m{level}"
+                           f"\x1b[0m"
+                           f"\x1b[1m{tag}\x1b[0m:{msg}")
+                out.append(colored + nl)
+                continue
+            m = self._LOGCAT_TIME_RE.match(body)
+            if m:
+                ts, level, tag, pid, msg = m.groups()
+                colored = (f"\x1b[2m{ts}\x1b[0m "
+                           f"\x1b[{level_color.get(level, '0')}m{level}"
+                           f"\x1b[0m/\x1b[1m{tag}\x1b[0m({pid}):{msg}")
+                out.append(colored + nl)
+                continue
+            m = self._KERNEL_RE.match(body)
+            if m:
+                ts, msg = m.groups()
+                if self._ERR_RE.search(msg):
+                    msg = f"\x1b[1;31m{msg}\x1b[0m"
+                elif self._WARN_RE.search(msg):
+                    msg = f"\x1b[33m{msg}\x1b[0m"
+                out.append(f"\x1b[2;37m{ts}\x1b[0m {msg}{nl}")
+                continue
+            if body.startswith('--------- beginning of'):
+                out.append(f"\x1b[2m{body}\x1b[0m{nl}")
+                continue
+            out.append(line)
+        return ''.join(out)
+
+    @staticmethod
+    def _is_streaming_command(line: str):
+        """Return (is_stream, command) for real-time commands."""
+        s = (line or '').strip()
+        if s.startswith('stream '):
+            return True, s[7:].strip()
+        if re.match(r'^logcat(\s|$)', s):
+            if re.search(r'(^|\s)(-d|-t|-c|-g|-G|-h|--help)(\s|$)', s):
+                return False, ''
+            return True, s
+        if re.match(r'^dmesg(\s|$)', s) and re.search(
+                r'(^|\s)(-w|--follow)(\s|$)', s):
+            return True, s
+        if re.match(r'^tail(\s|$)', s) and re.search(
+                r'(^|\s)-[fF](\s|$)', s):
+            return True, s
+        return False, ''
+
     _BUILTIN_CMDS = ['help', 'uboot', 'reconnect', 'status', 'quit', 'exit', 'q',
                      'll ', 'la ', 'l ', '..', '...', 'clear', 'history ',
+                     'stream ', 'logcat ', 'dmesg ',
                      'ls ', 'ps -A', 'pwd', 'date', 'uptime', 'df -h',
                      'free', 'dmesg ', 'logcat ', 'getprop ', 'cat ',
                      'cd ', 'echo ', 'head ', 'tail ', 'grep ', 'mount']
@@ -1678,6 +1915,27 @@ try {{
                         last_state['value'] = None
                     elif user_input:
                         cmd = self._prepare_interactive_command(user_input)
+                        is_stream, stream_cmd = self._is_streaming_command(cmd)
+                        if is_stream:
+                            print("▶ 实时输出中，按 Ctrl-C 停止...",
+                                  flush=True)
+                            printer = _StreamPrinter(self)
+                            resp = _client_stream(stream_cmd, printer.feed)
+                            printer.flush()
+                            if printer.prompt:
+                                self.device_prompt = printer.prompt
+                            if printer.cwd:
+                                self.device_cwd = printer.cwd
+                            print()
+                            if resp is None:
+                                print(f"❌ 实时输出失败: "
+                                      f"{_LAST_CLIENT_ERROR or '未知错误'}")
+                                if not _socket_alive() and _ensure_server():
+                                    print("✅ 服务器已重启")
+                            elif not resp.get('ok', True):
+                                print("❌ 实时命令结束（串口未连接）")
+                            last_state['value'] = None
+                            continue
                         results = _client_request([cmd], timeout=20,
                                                   interruptible=True)
                         if results is None:
@@ -1702,7 +1960,13 @@ try {{
                             self.device_cwd = r['cwd']
                         if r and r.get('ok'):
                             out = r.get('output') or ''
-                            print(out if out.strip() else "(ok, no output)")
+                            if out.strip():
+                                sys.stdout.write(self._format_output(out))
+                                if not out.endswith('\n'):
+                                    sys.stdout.write('\n')
+                                sys.stdout.flush()
+                            else:
+                                print("(ok, no output)")
                             last_state['value'] = 'connected'
                         else:
                             msg = ((r or {}).get('output') or
@@ -1774,6 +2038,22 @@ try {{
                         self.reconnect(timeout=30, announce=True)
                     elif user_input:
                         cmd = self._prepare_interactive_command(user_input)
+                        is_stream, stream_cmd = self._is_streaming_command(cmd)
+                        if is_stream:
+                            print("▶ 实时输出中，按 Ctrl-C 停止...",
+                                  flush=True)
+                            printer = _StreamPrinter(self)
+                            ok = self.stream_command(stream_cmd, printer.feed)
+                            printer.flush()
+                            if printer.prompt:
+                                self.device_prompt = printer.prompt
+                            if printer.cwd:
+                                self.device_cwd = printer.cwd
+                            print()
+                            if not ok:
+                                print(f"❌ 实时输出失败: "
+                                      f"{self.last_error or '未知错误'}")
+                            continue
                         result = self.execute_command(cmd)
                         if result is None:
                             print("⚠️ 无响应 —— 设备 shell 未应答；"
@@ -1781,7 +2061,10 @@ try {{
                         elif str(result).startswith('Error'):
                             print(f"❌ {result}")
                         elif str(result).strip():
-                            print(result)
+                            sys.stdout.write(self._format_output(str(result)))
+                            if not str(result).endswith('\n'):
+                                sys.stdout.write('\n')
+                            sys.stdout.flush()
                         else:
                             print("(ok, no output)")
                 except KeyboardInterrupt:
@@ -1817,8 +2100,13 @@ try {{
   ll / la / l                  # ls -l / ls -a / ls -CF（本地快捷命令）
   .. / ...                     # cd .. / cd ../..
   clear / history              # 本地清屏 / 查看历史
-  Ctrl-C                       # 提示符下取消输入；命令执行中中断设备命令
+  logcat / dmesg -w / tail -f  # 实时流式输出（Ctrl-C 停止）
+  stream <cmd>                 # 强制以实时流模式运行命令
+  Ctrl-C                       # 提示符下取消输入；命令/实时输出中中断设备命令
   quit                         # 退出 (Ctrl-D 也可以)
+
+  Colors: ls 文件类型、logcat 级别、dmesg 错误/警告会自动着色；
+          --no-color 可关闭（NO_COLOR 环境变量不会影响本工具）。
 
   Type 'uboot' for U-Boot commands
         """
@@ -2223,6 +2511,103 @@ def _client_request(commands, timeout=60.0, interruptible=False):
     return results if isinstance(results, list) else None
 
 
+class _StreamPrinter:
+    """Line-buffered printer for real-time device output."""
+
+    def __init__(self, tool):
+        self.tool = tool
+        self.buf = ''
+        self.prompt = None
+        self.cwd = None
+
+    def feed(self, text: str):
+        text = text.replace('\r\n', '\n').replace('\r', '\n')
+        self.buf += text
+        while '\n' in self.buf:
+            line, self.buf = self.buf.split('\n', 1)
+            self._emit(line)
+
+    def _emit(self, line: str):
+        if self.tool._looks_like_device_prompt(line):
+            prompt, cwd = self.tool._extract_prompt(line)
+            if prompt:
+                self.prompt = prompt
+            if cwd:
+                self.cwd = cwd
+            return
+        out = self.tool._format_output(line + '\n')
+        sys.stdout.write(out)
+        sys.stdout.flush()
+
+    def flush(self):
+        if self.buf:
+            self._emit(self.buf)
+            self.buf = ''
+
+
+def _client_stream(command: str, on_chunk):
+    """Request a real-time stream from the server and feed chunks to
+    on_chunk. Returns the final {'done': True, ...} dict or None."""
+    global _LAST_CLIENT_ERROR
+    _LAST_CLIENT_ERROR = None
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(None)
+        sock.connect(SOCKET_PATH)
+        sock.sendall((json.dumps({'commands': [command],
+                                  'stream': True}) + '\n').encode('utf-8'))
+        buf = b''
+        while True:
+            try:
+                chunk = sock.recv(65536)
+            except KeyboardInterrupt:
+                if _send_interrupt_request():
+                    print("\n⏹ 已发送 Ctrl-C，正在停止实时输出...",
+                          flush=True)
+                else:
+                    print("\n⚠️ 中断请求发送失败（服务器可能已断开）",
+                          flush=True)
+                continue
+            if not chunk:
+                break
+            buf += chunk
+            while b'\n' in buf:
+                line, buf = buf.split(b'\n', 1)
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line.decode('utf-8', errors='replace'))
+                except Exception:
+                    continue
+                if obj.get('chunk'):
+                    try:
+                        text = base64.b64decode(obj['chunk']).decode(
+                            'utf-8', errors='replace')
+                    except Exception:
+                        continue
+                    on_chunk(text)
+                if obj.get('done'):
+                    return obj
+        _LAST_CLIENT_ERROR = '实时输出连接已断开'
+        return None
+    except socket.timeout:
+        _LAST_CLIENT_ERROR = '实时输出超时'
+        return None
+    except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError):
+        _LAST_CLIENT_ERROR = '服务器未运行'
+        return None
+    except Exception as e:
+        _LAST_CLIENT_ERROR = f'实时输出失败: {e}'
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
 def _server_status(timeout: float = 3.0) -> Optional[dict]:
     """Fetch the server's connection/health snapshot, or None if unreachable."""
     resp = _server_request(['__WSLSERVER_STATUS__'], timeout=timeout)
@@ -2604,6 +2989,34 @@ def run_server():
                             'status': status_snapshot()})
                 return
 
+            if req.get('stream'):
+                cmd = commands[0] if commands else ''
+                if (not cmd or tool.serial_state != 'connected' or
+                        not tool._session_alive()):
+                    send(conn, {'done': True, 'ok': False,
+                                'error': '串口未连接',
+                                'status': status_snapshot()})
+                    return
+                stop_flag = threading.Event()
+
+                def on_chunk(data):
+                    try:
+                        conn.sendall((json.dumps(
+                            {'chunk': base64.b64encode(
+                                data.encode('utf-8')).decode('ascii')}) +
+                            '\n').encode('utf-8'))
+                    except Exception:
+                        stop_flag.set()
+
+                with serial_lock:
+                    ok = tool.stream_command(cmd, on_chunk, stop_flag)
+                try:
+                    send(conn, {'done': True, 'ok': ok,
+                                'status': status_snapshot()})
+                except Exception:
+                    pass
+                return
+
             timeout = req.get('timeout', 60)
             try:
                 timeout = float(timeout)
@@ -2758,7 +3171,11 @@ Configuration:
     if args.simple_prompt:
         tool.prompt_style = 'simple'
     mode = (tool.color_mode or 'auto').lower()
-    if args.no_color or mode == 'never' or os.environ.get('NO_COLOR') is not None:
+    # NOTE: NO_COLOR is intentionally not honoured here. This tool is a
+    # terminal emulator for a serial console and the DSH/agent environment
+    # commonly exports NO_COLOR=1, which would silently remove all colors.
+    # Use --no-color (or color=never) to disable them explicitly.
+    if args.no_color or mode == 'never':
         tool.color_enabled = False
     elif mode == 'always':
         tool.color_enabled = True

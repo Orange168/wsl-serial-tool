@@ -150,14 +150,23 @@ Interactive mode now mirrors a normal Linux serial console instead of a fixed
 - The local prompt is parsed from the device (`console:/data $`,
   `130|console:/data $`, `root@host:/path#`) and updates automatically after
   `cd`. Paths are blue, `$` green, `#` red, exit-status prefix yellow.
-- `ls` is colorized only in interactive TTY mode; `-c`, batch, `--json`, pipes
-  and non-TTY output stay free of ANSI escapes.
+- `ls`/`ll` are colorized by file type in interactive TTY mode; `-c`, batch,
+  `--json`, pipes and non-TTY output stay free of ANSI escapes.
+- Android `logcat` lines are colored by level (V/D/I/W/E/F); kernel/dmesg lines
+  get a dim timestamp and red/yellow highlighting for errors/warnings.
+- Real-time commands stream live instead of timing out after a fixed window:
+  `logcat` (unless `-d/-t/-c/-g`), `dmesg -w`, `tail -f/-F`, or any
+  `stream <cmd>`. Ctrl-C stops the stream and returns to the shell. A command
+  that times out is interrupted so it cannot block the device shell.
+- `NO_COLOR` is intentionally ignored (agent/CI environments often set it);
+  use `--no-color` or `color = never` to disable colors explicitly.
 - History is stored in `~/.wsl-serial/history`.
 - Tab uses bash-like completion (common prefix, then candidate list).
 - Ctrl-C:
   - at the prompt: clears the current line, does not exit;
-  - during a command: sends a real SIGINT to the device (the resident session
-    polls stdin while waiting) and prints `⏹ 已发送 Ctrl-C`.
+  - during a command or real-time stream: sends a real SIGINT to the device
+    (the resident session polls stdin while waiting) and prints
+    `⏹ 已发送 Ctrl-C`.
 - Local shortcuts: `ll`, `la`, `l`, `..`, `...`, `clear`, `history`,
   `history -c`, plus `status` / `reconnect`.
 

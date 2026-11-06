@@ -107,6 +107,37 @@ class PromptUnitTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class OutputFormatUnitTest(unittest.TestCase):
+    def test_logcat_and_kernel_colors(self):
+        t = bare_tool()
+        t.color_enabled = True
+        text = (
+            '11-06 11:48:38.340   401   410 I system_server: ok\n'
+            '11-06 11:48:39.340   401   410 E AndroidRuntime: boom\n'
+            '[  123.456] kernel panic - not syncing\n'
+            'plain output\n'
+        )
+        out = t._format_output(text)
+        self.assertIn('\x1b[1;31mE\x1b[0m', out)
+        self.assertIn('\x1b[1;31mkernel panic', out)
+        self.assertIn('plain output', out)
+        t.color_enabled = False
+        self.assertEqual(t._format_output(text), text)
+
+    def test_streaming_detection(self):
+        t = bare_tool()
+        self.assertEqual(t._is_streaming_command('logcat')[0], True)
+        self.assertEqual(t._is_streaming_command('logcat -v time')[0], True)
+        self.assertEqual(t._is_streaming_command('logcat -d')[0], False)
+        self.assertEqual(t._is_streaming_command('logcat -t 100')[0], False)
+        self.assertEqual(t._is_streaming_command('dmesg')[0], False)
+        self.assertEqual(t._is_streaming_command('dmesg -w')[0], True)
+        self.assertEqual(t._is_streaming_command('tail -f /x')[0], True)
+        is_stream, cmd = t._is_streaming_command('stream mycmd arg')
+        self.assertTrue(is_stream)
+        self.assertEqual(cmd, 'mycmd arg')
+
+
 class InitScriptUnitTest(unittest.TestCase):
     def test_resident_script_has_init_and_interrupt(self):
         script = wsl_serial.WSLSerial.RESIDENT_PS
@@ -281,6 +312,32 @@ class InteractiveIntegrationTest(unittest.TestCase):
         self.assertTrue(data['cmd']['results'][0]['ok'])
         self.assertIn('interrupted', data['cmd']['results'][0]['output'])
         self.assertLess(elapsed, 15)
+
+    def test_streaming_logcat_roundtrip(self):
+        self.start_server()
+        code = (
+            'import json, threading, time, wsl_serial\n'
+            'chunks = []\n'
+            'res = {}\n'
+            'def run():\n'
+            "    res['done'] = wsl_serial._client_stream('logcat', chunks.append)\n"
+            't = threading.Thread(target=run)\n'
+            't.start()\n'
+            'time.sleep(0.8)\n'
+            "wsl_serial._server_request(['__WSLSERVER_INTERRUPT__'], timeout=3)\n"
+            't.join(12)\n'
+            "print(json.dumps({'chunks': ''.join(chunks),"
+            " 'done': bool(res.get('done'))}))\n"
+        )
+        t0 = time.time()
+        r = self.run_py(code, timeout=30)
+        elapsed = time.time() - t0
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertTrue(data['done'])
+        self.assertIn('fake streaming log line', data['chunks'])
+        self.assertIn('AndroidRuntime', data['chunks'])
+        self.assertLess(elapsed, 10)
 
     def test_stop_restores_echo(self):
         self.start_server()

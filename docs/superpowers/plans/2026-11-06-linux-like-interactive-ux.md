@@ -153,6 +153,20 @@ command is running.
 - [ ] Run `python3 -m unittest discover -s tests -v`; all pass.
 - [ ] Commit.
 
+### Task 8: Follow-up — log colors and real-time streaming
+
+**Files:** `wsl_serial.py`, `README.md`, `tests/fake_powershell.py`,
+`tests/test_interactive_ux.py`
+
+- `ls`/`ll` color restored (ignore `NO_COLOR`; `--no-color` still wins).
+- `logcat` level colors; kernel/dmesg error/warning highlighting.
+- Streaming protocol: `__WSLSTREAM__` / `S <b64>` / `E STREAM_END`;
+  server `stream=True` request; client `_client_stream` + `_StreamPrinter`.
+- Streaming detection: `logcat` (not `-d/-t/-c/-g/-G/-h`), `dmesg -w`,
+  `tail -f/-F`, `stream <cmd>`.
+- Timed-out commands send Ctrl-C so they cannot leave the device shell stuck.
+- Tests: formatter, detection, fake stream round-trip, real `logcat` + Ctrl-C.
+
 ### Task 7: Real-device acceptance and docs
 
 **Files:**

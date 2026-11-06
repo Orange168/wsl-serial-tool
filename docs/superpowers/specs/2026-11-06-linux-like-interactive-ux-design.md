@@ -84,8 +84,12 @@ newly spawned server; an already-running server requires a restart).
 - Interactive `ls` is rewritten to `ls --color=always` only when stdout is a
   TTY, colors are enabled, and the command has no pipe/redirection. This keeps
   `-c`, batch, and JSON output free of escape codes.
+- Android `logcat` lines get level colors (V/D/I/W/E/F); kernel/`dmesg` lines
+  get a dim timestamp and red/yellow error/warning highlighting. This applies
+  to interactive output and real-time streams only.
+- `NO_COLOR` is intentionally ignored (agent/CI shells often export it); use
+  `--no-color` or `color = never`.
 - No pager in this iteration.
-- Kernel log lines are left untouched.
 
 ### 4. Interactive input
 
@@ -96,6 +100,12 @@ newly spawned server; an already-running server requires a restart).
 - Ctrl-L: readline `clear-screen`.
 - Ctrl-C at prompt: clear the line and stay.
 - Ctrl-D / `quit` / `exit`: exit.
+- Real-time commands (`logcat` unless dump/clear/size, `dmesg -w`,
+  `tail -f/-F`, or explicit `stream <cmd>`) use a streaming protocol:
+  the resident session emits `S <b64>` chunks, the server forwards them over
+  JSON lines, and the client prints them immediately. Ctrl-C writes `0x03`
+  and ends the stream. A timed-out normal command is interrupted instead of
+  being left running on the device.
 - Ctrl-C during a command:
   - client catches `KeyboardInterrupt` while waiting for the response and sends
     `__WSLSERVER_INTERRUPT__`;

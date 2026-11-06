@@ -143,6 +143,35 @@ def resident(script: str) -> int:
         parts = line.split('\t')
         if len(parts) < 2:
             continue
+        if parts[0] == '__WSLSTREAM__':
+            try:
+                scmd = base64.b64decode(parts[1]).decode('utf-8')
+            except Exception:
+                scmd = '?'
+            mark('stream_started.txt', scmd)
+            # emit a couple of realistic log lines, then wait for Ctrl-C
+            lines = [
+                '11-06 11:48:38.340   401   410 I system_server: '
+                'fake streaming log line\n',
+                '11-06 11:48:39.340   401   410 E AndroidRuntime: '
+                'fake streaming error\n',
+            ]
+            for item in lines:
+                print('S ' + b64(item), flush=True)
+                time.sleep(0.2)
+            deadline = time.time() + 10
+            interrupted = False
+            while time.time() < deadline:
+                pending = read_line(0.05)
+                if pending == '__WSLINT__':
+                    interrupted = True
+                    break
+                if pending in ('QUIT', '__WSL_EOF__'):
+                    mark('echo_restored.txt')
+                    return 0
+            print('S ' + b64('console:/fake $ '), flush=True)
+            print('E STREAM_END', flush=True)
+            continue
         marker = parts[0]
         try:
             cmd = base64.b64decode(parts[1]).decode('utf-8')
