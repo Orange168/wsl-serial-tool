@@ -57,6 +57,11 @@ class PromptUnitTest(unittest.TestCase):
         t.prompt_style = 'simple'
         self.assertEqual(t._render_prompt('console:/proc $'), 'serial> ')
 
+    def test_ctrl_c_echo_line_is_removed(self):
+        raw = '^C\r\noutput\r\nmarker\r\nconsole:/data $ '
+        clean = wsl_serial.WSLSerial._clean_response(raw, 'cmd', 'marker')
+        self.assertEqual(clean, 'output')
+
     def test_long_command_echo_redraw_is_removed(self):
         cmd = 'echo ' + 'A' * 150 + '; pwd'
         redraw = ('echo ' + 'A' * 56 + '\r' + 'A' * 45 +

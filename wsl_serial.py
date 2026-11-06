@@ -1157,6 +1157,9 @@ try {{
             if re.fullmatch(r'[WSLRES\d_]+', stripped) and \
                re.search(r'(WSLRES|WSLR|RES_|ES_|S_\d|\d__|_$)', stripped):
                 continue
+            # shell interrupt/echo artifacts from a Ctrl-C
+            if stripped in ('^C', '^C^C', '^\\', '^\\^\\'):
+                continue
             # truncated prompt fragments
             if stripped in ('conso', 'cons', 'con', 'console', 'console:', 'console:/'):
                 continue
