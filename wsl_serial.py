@@ -127,6 +127,10 @@ class WSLSerial:
         self.term_cols = 80
         self.device_prompt = None
         self.device_cwd = None
+        self._completion_menu_key = None
+        self._completion_menu_page = 0
+        self._current_prompt = 'serial> '
+        self._current_display_prompt = 'serial> '
         self.history_file = os.path.join(_state_dir(), 'history')
         self.saved_commands_file = os.path.join(_state_dir(),
                                                 'saved_commands.json')
@@ -1838,6 +1842,36 @@ try {{
                     if c.startswith(text)]
         return None
 
+    def _show_completion_menu(self, line: str, candidates: List[str]):
+        """Print a paged candidate list (20 per page) and redraw the input."""
+        total = len(candidates)
+        if total <= 0:
+            return
+        page_size = 20
+        pages = (total + page_size - 1) // page_size
+        if self._completion_menu_key != line:
+            self._completion_menu_key = line
+            self._completion_menu_page = 0
+        else:
+            self._completion_menu_page = (self._completion_menu_page + 1) % pages
+        page = self._completion_menu_page
+        start = page * page_size
+        end = min(start + page_size, total)
+        print(f"\n📋 {total} 个候选（第 {page + 1}/{pages} 页）:")
+        for item in candidates[start:end]:
+            print(f"   {item}")
+        if pages > 1:
+            remaining = total - end
+            if remaining > 0:
+                print(f"   ... more ... 还有 {remaining} 个，"
+                      "继续按 Tab 查看下一页")
+            else:
+                print("   ... more ... 已到最后一页，继续按 Tab 回到第一页")
+        else:
+            print("   （继续输入可缩小范围）")
+        sys.stdout.write(self._current_display_prompt + line)
+        sys.stdout.flush()
+
     def _completion_candidates(self, line: str, text: str, fetch):
         """Return completion candidates for the current token.
 
@@ -1896,23 +1930,23 @@ try {{
                      'cd ', 'echo ', 'head ', 'tail ', 'grep ', 'mount']
 
     def _complete(self, text, state):
-        """readline completer: builtin/saved commands, redirection targets and
-        device-side path completion (cached per input line)."""
-        line = readline.get_line_buffer()
-        results = []
-        if state == 0:
-            if self._completion_cache_key != line:
-                self._completion_cache_key = line
-                try:
-                    self._completion_cache = self._completion_candidates(
-                        line, text, self.execute_command)
-                except Exception:
-                    self._completion_cache = []
-            results = self._completion_cache
-        try:
-            return results[state]
-        except IndexError:
+        """readline completer with a paged candidate menu (20 per page)."""
+        if state != 0:
             return None
+        line = readline.get_line_buffer()
+        if self._completion_cache_key != line:
+            self._completion_cache_key = line
+            try:
+                self._completion_cache = self._completion_candidates(
+                    line, text, self.execute_command)
+            except Exception:
+                self._completion_cache = []
+        cands = self._completion_cache
+        if len(cands) == 1:
+            return cands[0]
+        if len(cands) > 1:
+            self._show_completion_menu(line, cands)
+        return None
 
     def interactive_mode(self, server_mode=False):
         """Interactive command mode (server client or local resident session)."""
@@ -1964,34 +1998,36 @@ try {{
             completion_cache = {'key': None, 'results': []}
 
             def server_complete(text, state):
-                line = readline.get_line_buffer()
-                results = []
-                if state == 0:
-                    if completion_cache['key'] != line:
-                        completion_cache['key'] = line
-
-                        def fetch(cmd):
-                            res = _client_request([cmd], timeout=15)
-                            if res and len(res) > 0 and res[0].get('ok'):
-                                return res[0].get('output') or ''
-                            return ''
-
-                        try:
-                            completion_cache['results'] = \
-                                self._completion_candidates(line, text, fetch)
-                        except Exception:
-                            completion_cache['results'] = []
-                    results = completion_cache['results']
-                try:
-                    return results[state]
-                except IndexError:
+                if state != 0:
                     return None
+                line = readline.get_line_buffer()
+                if completion_cache['key'] != line:
+                    completion_cache['key'] = line
+
+                    def fetch(cmd):
+                        res = _client_request([cmd], timeout=15)
+                        if res and len(res) > 0 and res[0].get('ok'):
+                            return res[0].get('output') or ''
+                        return ''
+
+                    try:
+                        completion_cache['results'] = \
+                            self._completion_candidates(line, text, fetch)
+                    except Exception:
+                        completion_cache['results'] = []
+                cands = completion_cache['results']
+                if len(cands) == 1:
+                    return cands[0]
+                if len(cands) > 1:
+                    self._show_completion_menu(line, cands)
+                return None
 
             readline.set_completer(server_complete)
             readline.set_completer_delims(' \t\n')
             # bash-like: complete the common prefix first, list on second Tab
             readline.parse_and_bind('tab: complete')
-            readline.parse_and_bind('set show-all-if-ambiguous on')
+            readline.parse_and_bind('set show-all-if-ambiguous off')
+            readline.parse_and_bind('set bell-style none')
             try:
                 readline.parse_and_bind('set completion-ignore-case on')
             except Exception:
@@ -2047,6 +2083,9 @@ try {{
                         forced_command = None
                     else:
                         prompt = self._render_prompt()
+                        self._current_prompt = prompt
+                        self._current_display_prompt = (
+                            prompt.replace('\001', '').replace('\002', ''))
                         before = self._history_length()
                         user_input = input(prompt).strip()
                         self._record_history(user_input, before)
@@ -2167,7 +2206,8 @@ try {{
             readline.set_completer(self._complete)
             readline.set_completer_delims(' \t\n')
             readline.parse_and_bind('tab: complete')
-            readline.parse_and_bind('set show-all-if-ambiguous on')
+            readline.parse_and_bind('set show-all-if-ambiguous off')
+            readline.parse_and_bind('set bell-style none')
             try:
                 readline.parse_and_bind('set completion-ignore-case on')
             except Exception:
@@ -2194,6 +2234,9 @@ try {{
                         forced_command = None
                     else:
                         prompt = self._render_prompt()
+                        self._current_prompt = prompt
+                        self._current_display_prompt = (
+                            prompt.replace('\001', '').replace('\002', ''))
                         before = self._history_length()
                         user_input = input(prompt).strip()
                         self._record_history(user_input, before)
@@ -2297,6 +2340,8 @@ try {{
   Ctrl-C                       # 提示符下取消输入；命令/实时输出中中断设备命令
   quit                         # 退出 (Ctrl-D 也可以)
 
+  Tab: 单候选直接补全；多候选每页列出 20 个，继续 Tab 翻下一页；
+       支持 echo 1 > /dev/<Tab> 等重定向/路径补全。
   Colors: ls 文件类型、logcat 级别、dmesg 错误/警告会自动着色；
           --no-color 可关闭（NO_COLOR 环境变量不会影响本工具）。
 

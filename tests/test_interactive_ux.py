@@ -33,6 +33,11 @@ def bare_tool():
     t.term_rows = 24
     t.term_cols = 80
     t.serial_state = 'disconnected'
+    t._completion_menu_key = None
+    t._completion_menu_page = 0
+    t._current_prompt = 'serial> '
+    t._current_display_prompt = 'serial> '
+    t.saved_commands_file = None
     return t
 
 
@@ -227,6 +232,23 @@ class CompletionUnitTest(unittest.TestCase):
         self.assertIn('foobar', cands)
         cands = self.t._completion_candidates('ec', 'ec', fetch)
         self.assertIn('echo ', cands)
+
+    def test_completion_menu_pages(self):
+        self.t._current_display_prompt = 'serial> '
+        cands = [f'/dev/item{i}' for i in range(45)]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.t._show_completion_menu('cmd /dev/i', cands)
+        out = buf.getvalue()
+        self.assertIn('45 个候选（第 1/3 页）', out)
+        self.assertIn('/dev/item0', out)
+        self.assertIn('/dev/item19', out)
+        self.assertNotIn('/dev/item20', out)
+        self.assertIn('more ...', out)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.t._show_completion_menu('cmd /dev/i', cands)
+        self.assertIn('第 2/3 页', buf.getvalue())
 
     def test_save_completion(self):
         self.t._write_saved_commands(['one', 'two'])

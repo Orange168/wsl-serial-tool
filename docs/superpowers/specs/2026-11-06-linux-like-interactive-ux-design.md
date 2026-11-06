@@ -162,6 +162,10 @@ local actions. `cd` is not intercepted.
   path-like tokens anywhere in the line, including `>/dev/` without a space.
   Candidates come from the device (`ls -1dp <prefix>*`) and are cached per
   input line.
+- Multiple candidates are printed by the client in pages of 20 with a
+  `more ...` hint; pressing Tab again shows the next page, and typing narrows
+  the range. A single candidate is inserted directly. Readline's own ambiguous
+  listing/bell is disabled so the menu is deterministic.
 - A local numbered command store is added at
   `~/.wsl-serial/saved_commands.json`:
   - `save "command"` / `save` (last executed) / `save ""`

@@ -163,7 +163,9 @@ Interactive mode now mirrors a normal Linux serial console instead of a fixed
 - `NO_COLOR` is intentionally ignored (agent/CI environments often set it);
   use `--no-color` or `color = never` to disable colors explicitly.
 - History is stored in `~/.wsl-serial/history`.
-- Tab uses bash-like completion (common prefix, then candidate list).
+- Tab uses a paged completion menu: a single match is inserted directly;
+  multiple matches are listed 20 per page with a `more ...` hint, and pressing
+  Tab again shows the next page. Typing more characters narrows the list.
   Path completion understands redirections and works for any path-like token:
   `echo 1 > /dev/<Tab>`, `echo 1 >/dev/<Tab>`, `2>/dev/<Tab>`, `cat /dev/<Tab>`.
 - Saved commands are local to the WSL user and persisted in
