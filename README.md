@@ -8,7 +8,9 @@ A simple and fast serial communication tool for WSL (Windows Subsystem for Linux
 - ⚡ Fast command execution (1-2 seconds)
 - 🎮 Interactive mode
 - 🐧 Linux-like console: live device prompt (`console:/path $`), ANSI colors,
-  terminal-width sync, persistent history, bash-style Tab, shortcuts, real Ctrl-C
+  terminal-width sync, persistent history, bash-style Tab (including
+  redirection/path completion), shortcuts, real Ctrl-C
+- 💾 Saved commands: numbered local `save` list, run with `save run N`
 - 🔁 Long-lived connection with automatic reconnect (port unplug / board reboot / server crash)
 - 🩺 Clear connect-failure reasons (port busy / missing / PowerShell timeout)
 - 📱 Android debugging optimized
@@ -162,6 +164,24 @@ Interactive mode now mirrors a normal Linux serial console instead of a fixed
   use `--no-color` or `color = never` to disable colors explicitly.
 - History is stored in `~/.wsl-serial/history`.
 - Tab uses bash-like completion (common prefix, then candidate list).
+  Path completion understands redirections and works for any path-like token:
+  `echo 1 > /dev/<Tab>`, `echo 1 >/dev/<Tab>`, `2>/dev/<Tab>`, `cat /dev/<Tab>`.
+- Saved commands are local to the WSL user and persisted in
+  `~/.wsl-serial/saved_commands.json`:
+
+  ```
+  save "reboot -p"      # save with the next number
+  save                  # save the last command actually executed
+  save ""               # same as save
+  save list             # 1  reboot -p
+  save run 1            # run saved command #1 (same path as typing it)
+  save del 1            # delete and renumber
+  save clear            # delete all
+  save -h               # help
+  ```
+
+  `save run N` supports the same streaming/color/Ctrl-C behavior as a typed
+  command; Tab completes `save` subcommands and saved numbers.
 - Ctrl-C:
   - at the prompt: clears the current line, does not exit;
   - during a command or real-time stream: sends a real SIGINT to the device

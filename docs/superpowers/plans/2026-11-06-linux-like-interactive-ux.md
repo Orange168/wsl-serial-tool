@@ -167,6 +167,19 @@ command is running.
 - Timed-out commands send Ctrl-C so they cannot leave the device shell stuck.
 - Tests: formatter, detection, fake stream round-trip, real `logcat` + Ctrl-C.
 
+### Task 9: Follow-up — redirection completion and saved commands
+
+**Files:** `wsl_serial.py`, `README.md`, `tests/test_interactive_ux.py`
+
+- `_completion_candidates(line, text, fetch)` handles redirection prefixes,
+  general path tokens, command names and `save` subcommands.
+- `_handle_save_command` implements the numbered command store
+  (`save`, `save "..."`, `list`, `run N`, `del N`, `clear`, `-h`).
+- Interactive loops support a `forced_command` so `save run N` reuses the
+  normal dispatch path (streaming/colors/Ctrl-C).
+- Tests: helper units, server-mode save/run, local-mode save/run, real
+  redirection completion in a pty.
+
 ### Task 7: Real-device acceptance and docs
 
 **Files:**

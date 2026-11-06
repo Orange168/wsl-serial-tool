@@ -38,6 +38,7 @@ except ImportError:
     READLINE = False
 import tempfile
 import shutil
+import shlex
 import configparser
 import argparse
 import queue as _queue
@@ -127,6 +128,8 @@ class WSLSerial:
         self.device_prompt = None
         self.device_cwd = None
         self.history_file = os.path.join(_state_dir(), 'history')
+        self.saved_commands_file = os.path.join(_state_dir(),
+                                                'saved_commands.json')
         self._io_lock = threading.Lock()
 
         # Setup encoding
@@ -1705,42 +1708,207 @@ try {{
             return True, s
         return False, ''
 
-    _BUILTIN_CMDS = ['help', 'uboot', 'reconnect', 'status', 'quit', 'exit', 'q',
-                     'll ', 'la ', 'l ', '..', '...', 'clear', 'history ',
+    # ---- saved commands ------------------------------------------------
+
+    def _load_saved_commands(self) -> List[str]:
+        try:
+            with open(self.saved_commands_file, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return [str(x) for x in data if str(x).strip()]
+        except Exception:
+            pass
+        return []
+
+    def _write_saved_commands(self, commands: List[str]) -> bool:
+        try:
+            os.makedirs(os.path.dirname(self.saved_commands_file),
+                        exist_ok=True)
+            tmp = (f"{self.saved_commands_file}.{os.getpid()}."
+                   f"{threading.get_ident()}.tmp")
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(commands, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.saved_commands_file)
+            return True
+        except Exception as e:
+            print(f"⚠️ 保存命令失败: {e}")
+            return False
+
+    @staticmethod
+    def _saved_help():
+        print("""
+💾 Saved commands
+  save "命令"       保存一条命令，自动编号
+  save              保存上一条实际执行的命令
+  save ""           同 save（保存上一条）
+  save list         列出已保存命令
+  save run N        执行第 N 条
+  save del N        删除第 N 条（自动重新编号）
+  save clear        清空所有保存命令
+  save -h           显示本帮助
+        """.strip())
+
+    def _handle_save_command(self, line: str, last_command: str = None):
+        """Handle a local `save ...` command. Returns (handled, run_command)."""
+        s = line.strip()
+        if s != 'save' and not s.startswith('save '):
+            return False, None
+        args = s[4:].strip()
+
+        if not args:
+            if last_command:
+                cmds = self._load_saved_commands()
+                cmds.append(last_command)
+                if self._write_saved_commands(cmds):
+                    print(f"✅ 已保存 #{len(cmds)}（上一条命令）: "
+                          f"{last_command}")
+            else:
+                self._saved_help()
+            return True, None
+        if args.lower() in ('-h', '--help', 'help'):
+            self._saved_help()
+            return True, None
+        if args.lower() == 'list':
+            cmds = self._load_saved_commands()
+            if not cmds:
+                print("(no saved commands)")
+            else:
+                print(f"💾 Saved commands ({self.saved_commands_file}):")
+                for i, cmd in enumerate(cmds, 1):
+                    print(f"{i:5d}  {cmd}")
+            return True, None
+        if args.lower() == 'clear':
+            n = len(self._load_saved_commands())
+            self._write_saved_commands([])
+            print(f"✅ cleared {n} saved command(s)")
+            return True, None
+
+        low = args.lower()
+        if (low == 'run' or low.startswith('run ') or low == 'del' or
+                low.startswith('del ')) and args[0] not in ('"', "'"):
+            parts = args.split()
+            if len(parts) < 2:
+                print("用法: save run N / save del N")
+                return True, None
+            try:
+                n = int(parts[1])
+            except ValueError:
+                print(f"❌ 无效编号: {parts[1]}")
+                return True, None
+            cmds = self._load_saved_commands()
+            if n < 1 or n > len(cmds):
+                print(f"❌ 没有第 {n} 条命令（共 {len(cmds)} 条）")
+                return True, None
+            if parts[0].lower() == 'run':
+                cmd = cmds[n - 1]
+                print(f"▶ [{n}] {cmd}")
+                return True, cmd
+            removed = cmds.pop(n - 1)
+            self._write_saved_commands(cmds)
+            print(f"✅ 已删除 #{n}: {removed}")
+            return True, None
+
+        text = args
+        if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+            text = text[1:-1]
+        if not text.strip():
+            if last_command:
+                text = last_command
+            else:
+                self._saved_help()
+                return True, None
+        cmds = self._load_saved_commands()
+        cmds.append(text)
+        if self._write_saved_commands(cmds):
+            print(f"✅ 已保存 #{len(cmds)}: {text}")
+        return True, None
+
+    # ---- completion helpers -------------------------------------------
+
+    def _saved_completion(self, line: str, text: str):
+        """Completion for `save ...` (subcommands and saved numbers)."""
+        if not re.match(r'^save(\s|$)', line):
+            return None
+        if re.match(r'^save\s+(run|del)\s+', line):
+            cmds = self._load_saved_commands()
+            return [str(i) for i in range(1, len(cmds) + 1)
+                    if str(i).startswith(text)]
+        if re.match(r'^save\s+\S*$', line):
+            return [c for c in ('list', 'run', 'del', 'clear', '-h')
+                    if c.startswith(text)]
+        return None
+
+    def _completion_candidates(self, line: str, text: str, fetch):
+        """Return completion candidates for the current token.
+
+        Handles redirection targets (`echo 1 > /dev/`), general path tokens,
+        command names and local `save` subcommands. `fetch(command)` runs a
+        device command and returns its output (local mode) or None."""
+        saved = self._saved_completion(line, text)
+        if saved is not None:
+            return saved
+
+        redir = re.match(r'^((?:\d*)?(?:>>?|<<?))(.*)$', text)
+        prefix = ''
+        frag = text
+        if redir and not redir.group(2).startswith('&'):
+            prefix = redir.group(1)
+            frag = redir.group(2)
+        before = line[:-len(text)] if text and line.endswith(text) else line
+        redirect_ctx = bool(re.search(
+            r'(?:^|\s)(?:\d*)?(?:>>?|<<?)\s*$', before))
+        command = (line.strip().split() or [''])[0]
+        path_commands = {'cd', 'cat', 'ls', 'll', 'la', 'l', 'head', 'tail',
+                         'grep', 'more', 'md5sum', 'chmod', 'rm', 'cp', 'mv',
+                         'echo', 'touch', 'mkdir', 'stat', 'file', 'dd'}
+        is_path = (bool(prefix) or redirect_ctx or
+                   frag.startswith(('/','./','../','~')) or '/' in frag)
+        if (not is_path and command in path_commands and
+                before.strip() and not frag.startswith('-')):
+            is_path = True
+
+        if is_path:
+            if not fetch:
+                return []
+            query = f"ls -1dp {shlex.quote(frag)}* 2>/dev/null | head -50"
+            out = fetch(query) or ''
+            candidates = []
+            for ln in out.splitlines():
+                c = ln.strip()
+                if not c or c.startswith('Error'):
+                    continue
+                if c.startswith(frag):
+                    candidates.append(prefix + c)
+            return candidates
+
+        # command names only at the start of the line
+        if not before.strip():
+            return ([c for c in self._BUILTIN_CMDS if c.startswith(text)]
+                    if text else list(self._BUILTIN_CMDS))
+        return []
+
+    _BUILTIN_CMDS = ['help', 'uboot', 'reconnect', 'status', 'save', 'quit',
+                     'exit', 'q', 'll ', 'la ', 'l ', '..', '...',
+                     'clear', 'history ',
                      'stream ', 'logcat ', 'dmesg ',
                      'ls ', 'ps -A', 'pwd', 'date', 'uptime', 'df -h',
                      'free', 'dmesg ', 'logcat ', 'getprop ', 'cat ',
                      'cd ', 'echo ', 'head ', 'tail ', 'grep ', 'mount']
 
     def _complete(self, text, state):
-        """readline completer: builtin commands + device-side path completion.
-        Device path queries are cached per line: first Tab issues the serial
-        query (may take ~0.5s), subsequent Tabs reuse the cached result."""
+        """readline completer: builtin/saved commands, redirection targets and
+        device-side path completion (cached per input line)."""
         line = readline.get_line_buffer()
         results = []
         if state == 0:
-            m = re.match(r'^\s*(cd|cat|ls|head|tail|grep|more|md5sum|chmod|rm|cp|mv)\s+(.*)$', line)
-            if m and m.group(2):
-                frag = m.group(2)
-                if self._completion_cache_key != line:
-                    self._completion_cache_key = line
+            if self._completion_cache_key != line:
+                self._completion_cache_key = line
+                try:
+                    self._completion_cache = self._completion_candidates(
+                        line, text, self.execute_command)
+                except Exception:
                     self._completion_cache = []
-                    try:
-                        glob_cmd = f'ls -1dp {frag}* 2>/dev/null | head -20'
-                        out = self.execute_command(glob_cmd)
-                        if out and not out.startswith('Error'):
-                            cands = [l.strip() for l in out.split('\n') if l.strip()]
-                            # Prefix matching: candidates should start with fragment
-                            # Also include if fragment is a directory prefix
-                            self._completion_cache = [
-                                c for c in cands
-                                if c.startswith(frag) or frag in c]
-                    except Exception:
-                        self._completion_cache = []
-                results = self._completion_cache
-            if not results:
-                results = [c for c in self._BUILTIN_CMDS
-                           if c.startswith(text)] if text else list(self._BUILTIN_CMDS)
+            results = self._completion_cache
         try:
             return results[state]
         except IndexError:
@@ -1799,31 +1967,21 @@ try {{
                 line = readline.get_line_buffer()
                 results = []
                 if state == 0:
-                    m = re.match(
-                        r'^\s*(cd|cat|ls|head|tail|grep|more|md5sum|chmod|rm|cp|mv)\s+(.*)$',
-                        line)
-                    if m and m.group(2):
-                        frag = m.group(2)
-                        if completion_cache['key'] != line:
-                            completion_cache['key'] = line
+                    if completion_cache['key'] != line:
+                        completion_cache['key'] = line
+
+                        def fetch(cmd):
+                            res = _client_request([cmd], timeout=15)
+                            if res and len(res) > 0 and res[0].get('ok'):
+                                return res[0].get('output') or ''
+                            return ''
+
+                        try:
+                            completion_cache['results'] = \
+                                self._completion_candidates(line, text, fetch)
+                        except Exception:
                             completion_cache['results'] = []
-                            try:
-                                glob_cmd = f'ls -1dp {frag}* 2>/dev/null | head -20'
-                                glob_results = _client_request([glob_cmd], timeout=15)
-                                if glob_results and len(glob_results) > 0 and glob_results[0]['ok']:
-                                    out = glob_results[0]['output']
-                                    cands = [l.strip() for l in out.split('\n')
-                                             if l.strip()]
-                                    completion_cache['results'] = [
-                                        c for c in cands
-                                        if c.startswith(frag) or frag in c]
-                            except Exception:
-                                completion_cache['results'] = []
-                        results = completion_cache['results']
-                    if not results:
-                        results = [c for c in self._BUILTIN_CMDS
-                                   if c.startswith(text)] if text \
-                            else list(self._BUILTIN_CMDS)
+                    results = completion_cache['results']
                 try:
                     return results[state]
                 except IndexError:
@@ -1877,18 +2035,31 @@ try {{
         self._sync_terminal_size(server_mode=True)
         last_state['value'] = None if st is None else last_state['value']
 
+        forced_command = None
+        last_command = None
         try:
             while True:
                 try:
                     self._sync_terminal_size(server_mode=True)
                     refresh_status()
-                    prompt = self._render_prompt()
-                    before = self._history_length()
-                    user_input = input(prompt).strip()
-                    self._record_history(user_input, before)
+                    if forced_command is not None:
+                        user_input = forced_command
+                        forced_command = None
+                    else:
+                        prompt = self._render_prompt()
+                        before = self._history_length()
+                        user_input = input(prompt).strip()
+                        self._record_history(user_input, before)
 
                     if user_input.lower() in ['quit', 'exit', 'q']:
                         break
+                    if user_input == 'save' or user_input.startswith('save '):
+                        handled, run_cmd = self._handle_save_command(
+                            user_input, last_command)
+                        if handled:
+                            if run_cmd is not None:
+                                forced_command = run_cmd
+                            continue
                     if self._local_action(user_input):
                         continue
                     if user_input.lower() == 'help':
@@ -1914,6 +2085,7 @@ try {{
                                     print("❌ 服务器重启失败，请检查设备后重试")
                         last_state['value'] = None
                     elif user_input:
+                        last_command = user_input
                         cmd = self._prepare_interactive_command(user_input)
                         is_stream, stream_cmd = self._is_streaming_command(cmd)
                         if is_stream:
@@ -2011,17 +2183,30 @@ try {{
         self._load_history()
         self._sync_terminal_size(server_mode=False)
 
+        forced_command = None
+        last_command = None
         try:
             while True:
                 try:
                     self._sync_terminal_size(server_mode=False)
-                    prompt = self._render_prompt()
-                    before = self._history_length()
-                    user_input = input(prompt).strip()
-                    self._record_history(user_input, before)
+                    if forced_command is not None:
+                        user_input = forced_command
+                        forced_command = None
+                    else:
+                        prompt = self._render_prompt()
+                        before = self._history_length()
+                        user_input = input(prompt).strip()
+                        self._record_history(user_input, before)
 
                     if user_input.lower() in ['quit', 'exit', 'q']:
                         break
+                    if user_input == 'save' or user_input.startswith('save '):
+                        handled, run_cmd = self._handle_save_command(
+                            user_input, last_command)
+                        if handled:
+                            if run_cmd is not None:
+                                forced_command = run_cmd
+                            continue
                     if self._local_action(user_input):
                         continue
                     if user_input.lower() == 'help':
@@ -2037,6 +2222,7 @@ try {{
                     elif user_input.lower() == 'reconnect':
                         self.reconnect(timeout=30, announce=True)
                     elif user_input:
+                        last_command = user_input
                         cmd = self._prepare_interactive_command(user_input)
                         is_stream, stream_cmd = self._is_streaming_command(cmd)
                         if is_stream:
@@ -2093,6 +2279,12 @@ try {{
   logcat -d | tail -10         # Application logs
   getprop ro.product.model     # Device model
   cat /proc/meminfo | head -5  # Memory details
+
+  Saved commands:
+  save "命令"                  # 收藏命令，自动编号
+  save list / run N / del N    # 列出 / 执行第 N 条 / 删除
+  save -h                      # 完整用法
+  save                         # 保存上一条实际执行的命令
 
   Session:
   status                       # 查看串口连接状态/自动重连进度

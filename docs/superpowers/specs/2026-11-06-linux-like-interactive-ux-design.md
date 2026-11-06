@@ -154,3 +154,18 @@ local actions. `cd` is not intercepted.
 - Phase 1: init/echo/size, prompt/cwd, color/cleaning, history/Tab/Ctrl-L,
   shortcuts, prompt-level Ctrl-C.
 - Phase 2: real interrupt during command, resize sync.
+
+
+## Follow-up (2026-11-06): redirection completion and saved commands
+
+- Tab completion recognizes redirection targets (`>`, `>>`, `2>`, `<`) and
+  path-like tokens anywhere in the line, including `>/dev/` without a space.
+  Candidates come from the device (`ls -1dp <prefix>*`) and are cached per
+  input line.
+- A local numbered command store is added at
+  `~/.wsl-serial/saved_commands.json`:
+  - `save "command"` / `save` (last executed) / `save ""`
+  - `save list`, `save run N`, `save del N`, `save clear`, `save -h`
+  - `save run N` re-enters the normal interactive dispatch, so streaming,
+    colors, shortcuts and Ctrl-C all apply.
+  - Tab completes `save` subcommands and saved numbers.

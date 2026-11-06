@@ -2,6 +2,8 @@
 """Tests for the Linux-like interactive UX (prompt, shortcuts, init,
 resize, Ctrl-C interrupt)."""
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -136,6 +138,102 @@ class OutputFormatUnitTest(unittest.TestCase):
         is_stream, cmd = t._is_streaming_command('stream mycmd arg')
         self.assertTrue(is_stream)
         self.assertEqual(cmd, 'mycmd arg')
+
+
+class SavedCommandsUnitTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.t = bare_tool()
+        self.t.saved_commands_file = os.path.join(self.tmp, 'saved.json')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def handle(self, line, last=None):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            result = self.t._handle_save_command(line, last)
+        return result, buf.getvalue()
+
+    def test_save_list_run_delete(self):
+        (handled, run), out = self.handle('save "echo hi"')
+        self.assertTrue(handled)
+        self.assertIsNone(run)
+        self.assertIn('已保存 #1', out)
+        _, listing = self.handle('save list')
+        self.assertIn('1  echo hi', listing)
+        (handled, run), out = self.handle('save run 1')
+        self.assertTrue(handled)
+        self.assertEqual(run, 'echo hi')
+        _, out = self.handle('save del 1')
+        self.assertIn('已删除 #1', out)
+        _, listing = self.handle('save list')
+        self.assertIn('(no saved commands)', listing)
+
+    def test_save_last_and_empty_quotes(self):
+        (handled, run), out = self.handle('save', last='pwd')
+        self.assertTrue(handled)
+        self.assertIn('已保存 #1', out)
+        _, listing = self.handle('save list')
+        self.assertIn('1  pwd', listing)
+        (handled, run), out = self.handle('save ""', last='uptime')
+        self.assertIn('已保存 #2', out)
+        _, listing = self.handle('save list')
+        self.assertIn('2  uptime', listing)
+
+    def test_save_clear_and_help(self):
+        self.handle('save "one"')
+        self.handle('save "two"')
+        _, out = self.handle('save clear')
+        self.assertIn('cleared 2', out)
+        _, listing = self.handle('save list')
+        self.assertIn('(no saved commands)', listing)
+        _, out = self.handle('save -h')
+        self.assertIn('Saved commands', out)
+
+
+class CompletionUnitTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.t = bare_tool()
+        self.t.saved_commands_file = os.path.join(self.tmp, 'saved.json')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @staticmethod
+    def fetch(table):
+        def _fetch(cmd):
+            for key, value in table.items():
+                if key in cmd:
+                    return value
+            return ''
+        return _fetch
+
+    def test_redirection_paths(self):
+        fetch = self.fetch({'/dev/': '/dev/null\n/dev/tty\n/other\n'})
+        cands = self.t._completion_candidates('echo 1 > /dev/', '/dev/', fetch)
+        self.assertIn('/dev/null', cands)
+        self.assertIn('/dev/tty', cands)
+        self.assertNotIn('/other', cands)
+        cands = self.t._completion_candidates('echo 1 >/dev/', '>/dev/', fetch)
+        self.assertIn('>/dev/null', cands)
+        cands = self.t._completion_candidates('echo 1 2>/dev/', '2>/dev/', fetch)
+        self.assertIn('2>/dev/null', cands)
+
+    def test_relative_redirect_and_command_names(self):
+        fetch = self.fetch({'fo': 'foobar\n'})
+        cands = self.t._completion_candidates('echo 1 > fo', 'fo', fetch)
+        self.assertIn('foobar', cands)
+        cands = self.t._completion_candidates('ec', 'ec', fetch)
+        self.assertIn('echo ', cands)
+
+    def test_save_completion(self):
+        self.t._write_saved_commands(['one', 'two'])
+        cands = self.t._completion_candidates('save r', 'r', None)
+        self.assertIn('run', cands)
+        cands = self.t._completion_candidates('save run ', '', None)
+        self.assertEqual(cands, ['1', '2'])
 
 
 class InitScriptUnitTest(unittest.TestCase):
@@ -338,6 +436,27 @@ class InteractiveIntegrationTest(unittest.TestCase):
         self.assertIn('fake streaming log line', data['chunks'])
         self.assertIn('AndroidRuntime', data['chunks'])
         self.assertLess(elapsed, 10)
+
+    def test_save_and_run_command(self):
+        self.start_server()
+        proc = subprocess.run(
+            [sys.executable, TOOL, '-i'], env=self.env,
+            input='save "echo saved-one"\nsave list\nsave run 1\nquit\n',
+            capture_output=True, text=True, timeout=90)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn('已保存 #1', proc.stdout)
+        self.assertIn('1  echo saved-one', proc.stdout)
+        self.assertIn('saved-one', proc.stdout)
+
+    def test_local_save_and_run(self):
+        proc = subprocess.run(
+            [sys.executable, TOOL, '-p', 'COM99', '-b', '115200', '-i'],
+            env=self.env,
+            input='save "echo local-one"\nsave run 1\nquit\n',
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn('已保存 #1', proc.stdout)
+        self.assertIn('local-one', proc.stdout)
 
     def test_stop_restores_echo(self):
         self.start_server()
