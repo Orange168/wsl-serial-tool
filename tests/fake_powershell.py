@@ -1,28 +1,30 @@
 #!/usr/bin/env python3
-"""A tiny fake powershell.exe used by the stability tests.
+"""A tiny fake powershell.exe used by the test suite.
 
 It implements just enough of the scripts wsl_serial.py generates:
   * port detection (GetPortNames)
   * test_connection (SUCCESS / PORT_BUSY / PORT_NOT_FOUND)
   * one-shot command execution
   * the long-lived resident session protocol (E READY, P 0/1, R <b64>,
-    E CLOSED, E OPEN_FAIL)
+    E CLOSED, E OPEN_FAIL, __WSLINT__, __WSLRESTORE__)
 
-The simulated device state lives in $FAKE_PS_STATE/mode:
-  ok          - port open, commands work
-  drop_once   - first resident session closes the port once, then recovers
-  close_alive - port silently closes while the resident process stays alive
-  down        - device unplugged / port does not exist
-  busy        - port held by another process
-  missing     - port does not exist
+The simulated device state lives in $FAKE_PS_STATE:
+  mode                 ok | drop_once | close_alive | down | busy | missing
+  cwd                  simulated device working directory
+  resident_script.txt  the script passed to the resident session
+  term_size.txt        last `stty rows R cols C`
+  echo_restored.txt    created when __WSLRESTORE__ / QUIT restores echo
 """
 
 import base64
 import os
+import posixpath
+import select
 import sys
 import time
 
 STATE_DIR = os.environ.get('FAKE_PS_STATE', '/tmp/fake-ps-state')
+_BUF = b''
 
 
 def mode() -> str:
@@ -33,16 +35,28 @@ def mode() -> str:
         return 'ok'
 
 
-def mark_dropped() -> None:
+def mark(name: str, content: str = '1') -> None:
     try:
-        with open(os.path.join(STATE_DIR, 'dropped'), 'w') as f:
-            f.write(str(time.time()))
+        with open(os.path.join(STATE_DIR, name), 'w') as f:
+            f.write(content)
     except OSError:
         pass
 
 
-def was_dropped() -> bool:
-    return os.path.exists(os.path.join(STATE_DIR, 'dropped'))
+def was_marked(name: str) -> bool:
+    return os.path.exists(os.path.join(STATE_DIR, name))
+
+
+def get_cwd() -> str:
+    try:
+        with open(os.path.join(STATE_DIR, 'cwd'), 'r') as f:
+            return f.read().strip() or '/fake'
+    except OSError:
+        return '/fake'
+
+
+def set_cwd(path: str) -> None:
+    mark('cwd', path)
 
 
 def b64(text: str) -> str:
@@ -53,7 +67,37 @@ def emit_closed(msg: str = '端口被关闭。') -> None:
     print('E CLOSED ' + b64(msg), flush=True)
 
 
-def resident() -> int:
+def prompt() -> str:
+    return f'console:{get_cwd()} $ '
+
+
+def read_line(timeout=None):
+    """Read one line from stdin, optionally waiting up to `timeout` seconds.
+    Uses os.read + select so lines buffered by TextIOWrapper do not hide
+    from the timeout."""
+    global _BUF
+    deadline = None if timeout is None else time.time() + timeout
+    while True:
+        if b'\n' in _BUF:
+            line, _BUF = _BUF.split(b'\n', 1)
+            return line.decode('utf-8', 'replace').rstrip('\r')
+        wait = None if deadline is None else max(0.0, deadline - time.time())
+        if wait is not None and wait <= 0:
+            return None
+        try:
+            r, _, _ = select.select([0], [], [], wait)
+        except Exception:
+            return None
+        if not r:
+            return None
+        data = os.read(0, 4096)
+        if not data:
+            return None
+        _BUF += data
+
+
+def resident(script: str) -> int:
+    mark('resident_script.txt', script)
     m = mode()
     if m == 'busy':
         print('E OPEN_FAIL Access to the port is denied.', flush=True)
@@ -62,20 +106,24 @@ def resident() -> int:
         print("E OPEN_FAIL The port 'COM99' does not exist.", flush=True)
         return 1
     print('E READY', flush=True)
-    for line in sys.stdin:
-        line = line.rstrip('\n')
-        if line == 'QUIT' or line == '':
-            if line == '':
-                continue
+
+    while True:
+        line = read_line(None)
+        if line is None or line in ('QUIT', '__WSL_EOF__'):
+            mark('echo_restored.txt')
             return 0
-        parts = line.split('\t')
-        marker = parts[0] if parts else ''
         current = mode()
 
-        if marker == '__WSLPING__':
+        if line == '__WSLPING__':
             open_port = current == 'ok' or (
-                current == 'drop_once' and was_dropped())
+                current == 'drop_once' and was_marked('dropped'))
             print('P 1' if open_port else 'P 0', flush=True)
+            continue
+        if line == '__WSLINT__':
+            # only meaningful while a command is being simulated; ignore idle
+            continue
+        if line == '__WSLRESTORE__':
+            mark('echo_restored.txt')
             continue
 
         if current in ('down', 'missing'):
@@ -84,22 +132,59 @@ def resident() -> int:
         if current == 'close_alive':
             emit_closed()
             continue
-        if current == 'drop_once' and not was_dropped():
-            mark_dropped()
+        if current == 'drop_once' and not was_marked('dropped'):
+            mark('dropped')
             emit_closed()
             return 4
         if current == 'busy':
             emit_closed('端口被占用。')
             return 4
 
+        parts = line.split('\t')
+        if len(parts) < 2:
+            continue
+        marker = parts[0]
         try:
             cmd = base64.b64decode(parts[1]).decode('utf-8')
         except Exception:
             cmd = '?'
-        # note: the real cleaner strips lines containing the command,
-        # so keep the canned output independent of the command text
-        resp = f'fake-result\r\n{marker}\r\n'
+
+        if cmd.strip() == 'pwd':
+            output = get_cwd()
+        elif cmd.startswith('cd '):
+            target = cmd[3:].strip()
+            if target:
+                set_cwd(posixpath.normpath(posixpath.join(get_cwd(), target))
+                        if not target.startswith('/') else target)
+            output = ''
+        elif cmd.startswith('stty rows '):
+            mark('term_size.txt', cmd)
+            output = ''
+        elif cmd.startswith('stty'):
+            if '-echo' in cmd:
+                mark('echo_off.txt')
+            output = ''
+        elif cmd.startswith('sleep'):
+            # simulate a long command that is interrupted by __WSLINT__
+            interrupted = False
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                pending = read_line(0.05)
+                if pending == '__WSLINT__':
+                    interrupted = True
+                    break
+                if pending in ('QUIT', '__WSL_EOF__'):
+                    mark('echo_restored.txt')
+                    return 0
+            output = 'interrupted' if interrupted else 'slept'
+        elif cmd.startswith('echo '):
+            output = cmd[5:]
+        else:
+            output = 'fake-result'
+
+        resp = f'{output}\r\n{marker}\r\n{prompt()}'
         print('R ' + b64(resp), flush=True)
+
     return 0
 
 
@@ -118,10 +203,10 @@ def main() -> int:
         else:
             print('SUCCESS')
         return 0
-    if '[Console]::In.ReadLine()' in script:
-        return resident()
+    if 'System.IO.StreamReader' in script or \
+            '[Console]::In.ReadLine()' in script:
+        return resident(script)
     if '__CMD_BEGIN__' in script:
-        # one-shot fallback: reply with a simple response block
         print('__CMD_BEGIN__')
         print('one-shot output')
         print('__CMD_END__')

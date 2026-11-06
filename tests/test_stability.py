@@ -173,7 +173,7 @@ class ServerStabilityTest(unittest.TestCase):
         self.assertGreaterEqual(st.get('reconnects_total') or 0, 1)
         r = self.run_cli('-c', 'pwd')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn('fake-result', r.stdout)
+        self.assertIn('/fake', r.stdout)
 
     def test_idle_closed_port_detected_by_ping(self):
         """A port that silently closes while idle must be detected by the
@@ -187,7 +187,7 @@ class ServerStabilityTest(unittest.TestCase):
         self.assertGreaterEqual(st.get('reconnects_total') or 0, 1)
         r = self.run_cli('-c', 'pwd')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn('fake-result', r.stdout)
+        self.assertIn('/fake', r.stdout)
 
     def test_unresponsive_server_is_restarted_by_client(self):
         self.start_server()

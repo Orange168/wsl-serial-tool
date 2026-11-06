@@ -7,6 +7,8 @@ A simple and fast serial communication tool for WSL (Windows Subsystem for Linux
 - 🔍 Auto port detection
 - ⚡ Fast command execution (1-2 seconds)
 - 🎮 Interactive mode
+- 🐧 Linux-like console: live device prompt (`console:/path $`), ANSI colors,
+  terminal-width sync, persistent history, bash-style Tab, shortcuts, real Ctrl-C
 - 🔁 Long-lived connection with automatic reconnect (port unplug / board reboot / server crash)
 - 🩺 Clear connect-failure reasons (port busy / missing / PowerShell timeout)
 - 📱 Android debugging optimized
@@ -121,11 +123,55 @@ gone, it prints a clear error and the server keeps retrying in the background.
 
 ### Tests
 
-No hardware is needed for the stability tests (they use a fake PowerShell):
+No hardware is needed for the tests (they use a fake PowerShell):
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+The suite covers auto-reconnect, prompt parsing, prompt rendering, shortcuts,
+device init script generation, resize, Ctrl-C interrupt, echo restore, and the
+existing stability regressions.
+
+## Linux-like Interactive Console
+
+Interactive mode now mirrors a normal Linux serial console instead of a fixed
+`serial>` prompt.
+
+- On connect, the tool optionally initializes the device shell:
+  - `stty rows/cols` from the local terminal size
+  - `export TERM=xterm-256color`
+  - `stty -echo` so commands are not echoed/redrawn (fixes long-command
+    `<`/backspace artifacts)
+  - `alias ll`, `la`, `l`
+- `echo` is restored on clean exit, reconnect, and `--server-stop`. If the
+  server and PowerShell are both force-killed, the next connection restores it
+  first.
+- The local prompt is parsed from the device (`console:/data $`,
+  `130|console:/data $`, `root@host:/path#`) and updates automatically after
+  `cd`. Paths are blue, `$` green, `#` red, exit-status prefix yellow.
+- `ls` is colorized only in interactive TTY mode; `-c`, batch, `--json`, pipes
+  and non-TTY output stay free of ANSI escapes.
+- History is stored in `~/.wsl-serial/history`.
+- Tab uses bash-like completion (common prefix, then candidate list).
+- Ctrl-C:
+  - at the prompt: clears the current line, does not exit;
+  - during a command: sends a real SIGINT to the device (the resident session
+    polls stdin while waiting) and prints `⏹ 已发送 Ctrl-C`.
+- Local shortcuts: `ll`, `la`, `l`, `..`, `...`, `clear`, `history`,
+  `history -c`, plus `status` / `reconnect`.
+
+Flags:
+
+```bash
+si --no-shell-init    # never touch the device shell (echo/size/aliases)
+si --simple-prompt    # keep the plain "serial>" prompt
+si --no-color         # disable ANSI colors
+```
+
+`--no-shell-init` only affects a newly started server; if a server is already
+running, run `wsl-serial --server-stop` first. The device shell changes are
+per-session; aliases/TERM disappear when the device shell exits or reboots.
 
 ## Configuration
 
@@ -136,6 +182,12 @@ Configuration file: `~/.wsl-serial/config.ini` (auto-created)
 port = COM58
 baudrate = 1500000
 timeout = 10
+# false == --no-shell-init
+shell_init = true
+# device | simple
+prompt_style = device
+# auto | always | never
+color = auto
 ```
 
 Edit if needed: `vim ~/.wsl-serial/config.ini`

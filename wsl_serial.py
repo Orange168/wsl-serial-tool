@@ -111,6 +111,23 @@ class WSLSerial:
         self.last_reconnect_at = None
         self._ever_connected = False
         self._last_open_error = None
+        # interactive UX state
+        env_init = os.environ.get('WSL_SERIAL_SHELL_INIT')
+        if env_init is not None:
+            self.shell_init = env_init.strip() != '0'
+        else:
+            self.shell_init = self.config.getboolean(
+                'DEFAULT', 'shell_init', fallback=True)
+        self.prompt_style = self.config.get(
+            'DEFAULT', 'prompt_style', fallback='device')
+        self.color_mode = self.config.get('DEFAULT', 'color', fallback='auto')
+        self.color_enabled = False   # set by main / interactive mode
+        self.term_rows = 24
+        self.term_cols = 80
+        self.device_prompt = None
+        self.device_cwd = None
+        self.history_file = os.path.join(_state_dir(), 'history')
+        self._io_lock = threading.Lock()
 
         # Setup encoding
         os.environ.update({
@@ -129,7 +146,10 @@ class WSLSerial:
             config['DEFAULT'] = {
                 'port': 'COM58',
                 'baudrate': '1500000',
-                'timeout': '10'
+                'timeout': '10',
+                'shell_init': 'true',
+                'prompt_style': 'device',
+                'color': 'auto'
             }
             with open(self.config_file, 'w') as f:
                 f.write("# WSL Serial Debug Tool Configuration\n")
@@ -415,7 +435,7 @@ try {{
 
     # ---- Resident session (long-lived PowerShell holding the port open) ----
 
-    RESIDENT_PS = r'''
+    RESIDENT_PS = r"""
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 function Emit-Lost([string]$msg) {
     $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($msg))
@@ -459,26 +479,128 @@ try {
     try { $port.Close() } catch {}
     exit 3
 }
+# one-time device shell init: restore echo (after a crash), match the local
+# terminal width, and disable device-side echo so commands are not redrawn.
+$initApplied = $false
+if (%INIT% -eq 1 -and $woke) {
+    try {
+        $port.WriteLine("stty echo")
+        Start-Sleep -Milliseconds 250
+        $port.WriteLine("stty rows %ROWS% cols %COLS%")
+        Start-Sleep -Milliseconds 200
+        $port.WriteLine("export TERM=xterm-256color")
+        Start-Sleep -Milliseconds 100
+        $port.WriteLine("alias ll='ls -l'; alias la='ls -a'; alias l='ls -CF'")
+        Start-Sleep -Milliseconds 150
+        $port.WriteLine("stty -echo")
+        Start-Sleep -Milliseconds 200
+        # wait until the no-echo command has actually been executed; without
+        # this the first user command can race the init and still be echoed
+        $port.WriteLine("echo __WSLINIT_DONE__")
+        $initBuf = ""
+        $initDeadline = (Get-Date).AddMilliseconds(2000)
+        while ((Get-Date) -lt $initDeadline) {
+            if ($port.BytesToRead -gt 0) { $initBuf += $port.ReadExisting() }
+            if ($initBuf -match "__WSLINIT_DONE__") { break }
+            Start-Sleep -Milliseconds 50
+        }
+        $port.DiscardInBuffer()
+        $initApplied = $true
+    } catch {}
+}
 [Console]::Out.WriteLine($(if ($woke) { "E READY" } else { "E NOWAKE" }))
 [Console]::Out.Flush()
-while ($true) {
-    $line = [Console]::In.ReadLine()
-    if ($null -eq $line) { break }
-    if ($line -eq "QUIT") { break }
-    $parts = $line.Split("`t")
-    $marker = $parts[0]
-    # health probe used by the server supervisor: reports whether the .NET
-    # SerialPort handle is still open, without touching the device
-    if ($marker -eq "__WSLPING__") {
+
+function Restore-Echo {
+    if ($initApplied) {
+        try {
+            $port.WriteLine("stty echo")
+            Start-Sleep -Milliseconds 300
+        } catch {}
+    }
+}
+
+# Asynchronous stdin: the command loop can poll for Ctrl-C (and ping/quit)
+# while it is waiting for the device response.
+$script:reader = $null
+$script:readTask = $null
+try {
+    $stdin = [Console]::OpenStandardInput()
+    $script:reader = New-Object System.IO.StreamReader($stdin, [System.Text.Encoding]::UTF8)
+    $script:readTask = $script:reader.ReadLineAsync()
+} catch {
+    $script:reader = $null
+    $script:readTask = $null
+}
+
+function Next-Line {
+    if ($null -eq $script:readTask) {
+        $line = [Console]::In.ReadLine()
+        if ($null -eq $line) { return "__WSL_EOF__" }
+        return $line
+    }
+    while ($true) {
+        try {
+            if ($script:readTask.Wait(500)) {
+                $line = $script:readTask.Result
+                if ($null -eq $line) { return "__WSL_EOF__" }
+                $script:readTask = $script:reader.ReadLineAsync()
+                return $line
+            }
+        } catch {
+            return "__WSL_EOF__"
+        }
+    }
+}
+
+function Poll-Line {
+    if ($null -eq $script:readTask) { return $null }
+    if (-not $script:readTask.IsCompleted) { return $null }
+    try {
+        $line = $script:readTask.Result
+        if ($null -eq $line) { return "__WSL_EOF__" }
+        $script:readTask = $script:reader.ReadLineAsync()
+        return $line
+    } catch {
+        return "__WSL_EOF__"
+    }
+}
+
+function Handle-Control([string]$line) {
+    if ($line -eq "__WSLPING__") {
         $open = "0"
         try {
             if ($null -ne $port -and $port.IsOpen) { $open = "1" }
         } catch {}
         [Console]::Out.WriteLine("P " + $open)
         [Console]::Out.Flush()
-        continue
+        return "__HANDLED__"
     }
+    if ($line -eq "__WSLINT__") {
+        # real SIGINT for the foreground device process
+        try { $port.Write([char]3) } catch {}
+        return "__HANDLED__"
+    }
+    if ($line -eq "__WSLRESTORE__") {
+        Restore-Echo
+        return "__HANDLED__"
+    }
+    if ($line -eq "QUIT" -or $line -eq "__WSL_EOF__") {
+        Restore-Echo
+        return "__EXIT__"
+    }
+    return ""
+}
+
+while ($true) {
+    $line = Next-Line
+    $ctl = Handle-Control $line
+    if ($ctl -eq "__EXIT__") { break }
+    if ($ctl -eq "__HANDLED__") { continue }
+    if ($null -eq $line -or $line -eq "") { continue }
+    $parts = $line.Split("`t")
     if ($parts.Count -lt 2) { continue }
+    $marker = $parts[0]
     try {
         $cmd = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[1]))
     } catch {
@@ -496,15 +618,21 @@ while ($true) {
         $port.WriteLine($cmd)
         $port.WriteLine("echo " + $marker)
         while ($attempts -lt 45) {
+            # process control lines (Ctrl-C / ping / quit) while busy
+            while ($true) {
+                $pending = Poll-Line
+                if ($null -eq $pending -or $pending -eq "") { break }
+                $pctl = Handle-Control $pending
+                if ($pctl -eq "__EXIT__") {
+                    try { $port.Close() } catch {}
+                    exit 0
+                }
+            }
             if ($port.BytesToRead -gt 0) {
                 $response += $port.ReadExisting()
                 $hasData = $true
                 $emptyReads = 0
                 # break only when the marker appears at the START of a line
-                # (= the marker OUTPUT line). The echoed command
-                # 'echo __WSLRES_N__' also contains the marker, and breaking
-                # on that echo truncates the response before the real output
-                # arrives (root cause of intermittent empty responses).
                 if ([regex]::IsMatch($response, "(?m)^" + [regex]::Escape($marker))) { break }
             } else {
                 if ($hasData) {
@@ -516,11 +644,8 @@ while ($true) {
             $attempts++
         }
     } catch {
-        # The port was closed/unplugged (e.g. the board re-enumerated).
-        # Report a distinguishable event and exit so the server supervisor
-        # can reopen the port with a fresh SerialPort object. Never append
-        # the error to the command output: that made failures look like
-        # successful output ([SERIAL_ERROR] ... with ok=true).
+        # The port was closed/unplugged. Report a distinguishable event and
+        # exit so the server supervisor reopens a fresh SerialPort.
         Emit-Lost $_.Exception.Message
         try { $port.Close() } catch {}
         exit 4
@@ -530,7 +655,7 @@ while ($true) {
     [Console]::Out.Flush()
 }
 try { $port.Close() } catch {}
-'''
+"""
 
     @staticmethod
     def _pump_output(proc, q):
@@ -557,8 +682,12 @@ try { $port.Close() } catch {}
         self._last_open_error and returns False."""
         self.stop_session()
         self._last_open_error = None
-        script = self.RESIDENT_PS.replace('%PORT%', str(self.port)).replace(
-            '%BAUD%', str(self.baudrate))
+        script = (self.RESIDENT_PS
+                  .replace('%PORT%', str(self.port))
+                  .replace('%BAUD%', str(self.baudrate))
+                  .replace('%ROWS%', str(self.term_rows))
+                  .replace('%COLS%', str(self.term_cols))
+                  .replace('%INIT%', '1' if self.shell_init else '0'))
         try:
             proc = subprocess.Popen(
                 [POWERSHELL, '-NoProfile', '-NonInteractive', '-Command', script],
@@ -650,6 +779,16 @@ try { $port.Close() } catch {}
             print("⚡ Resident session active (port held open)")
             if banner.startswith('E NOWAKE'):
                 print("⚠️ 设备 shell 暂未应答（板子可能正在启动），首条命令可能为空")
+
+        # seed the prompt/cwd (also verifies the session is usable after the
+        # async stdin switch); failure must not fail the connection
+        self.device_prompt = None
+        try:
+            probe = self._session_execute('pwd', timeout=5)
+            if probe is not None and probe.get('ok'):
+                self._finish_response(probe['output'], 'pwd', probe['marker'])
+        except Exception:
+            pass
         return True
 
     def _session_alive(self) -> bool:
@@ -670,7 +809,15 @@ try { $port.Close() } catch {}
             remaining = deadline - time.time()
             if remaining <= 0:
                 raise _queue.Empty
-            raw = self._q.get(timeout=remaining)
+            try:
+                raw = self._q.get(timeout=remaining)
+            except KeyboardInterrupt:
+                # local (non-server) mode: turn Ctrl-C into a device SIGINT
+                if self.send_interrupt():
+                    if not self.quiet:
+                        print("\n⏹ 已发送 Ctrl-C，等待设备返回...", flush=True)
+                    continue
+                raise
             if raw is None:
                 raise EOFError('resident session exited')
             if not raw:
@@ -696,8 +843,9 @@ try { $port.Close() } catch {}
         if not self._session_alive() or self._q is None or self._proc is None:
             return None
         try:
-            self._proc.stdin.write(f"{marker}\t{payload}\n")
-            self._proc.stdin.flush()
+            with self._io_lock:
+                self._proc.stdin.write(f"{marker}\t{payload}\n")
+                self._proc.stdin.flush()
         except Exception as e:
             self.last_error = f'串口会话写入失败: {e}'
             return None
@@ -776,8 +924,17 @@ try { $port.Close() } catch {}
             return
         try:
             if proc.poll() is None:
-                proc.stdin.write("QUIT\n")
-                proc.stdin.flush()
+                # ask the session to restore device echo before leaving
+                try:
+                    with self._io_lock:
+                        proc.stdin.write("__WSLRESTORE__\n")
+                        proc.stdin.flush()
+                    time.sleep(0.35)
+                except Exception:
+                    pass
+                with self._io_lock:
+                    proc.stdin.write("QUIT\n")
+                    proc.stdin.flush()
                 try:
                     proc.wait(timeout=3)
                 except Exception:
@@ -801,8 +958,9 @@ try { $port.Close() } catch {}
         if not self._session_alive() or self._q is None or self._proc is None:
             return False
         try:
-            self._proc.stdin.write("__WSLPING__\t\n")
-            self._proc.stdin.flush()
+            with self._io_lock:
+                self._proc.stdin.write("__WSLPING__\n")
+                self._proc.stdin.flush()
         except Exception as e:
             self.last_error = f'串口会话写入失败: {e}'
             return False
@@ -830,6 +988,19 @@ try { $port.Close() } catch {}
             return False
         except Exception as e:
             self.last_error = f'串口会话异常: {e}'
+            return False
+
+    def send_interrupt(self) -> bool:
+        """Ask the resident session to write Ctrl-C to the serial port."""
+        if not self._session_alive() or self._proc is None:
+            return False
+        try:
+            with self._io_lock:
+                self._proc.stdin.write("__WSLINT__\n")
+                self._proc.stdin.flush()
+            return True
+        except Exception as e:
+            self.last_error = f'发送中断失败: {e}'
             return False
 
     def reconnect_once(self) -> bool:
@@ -892,7 +1063,7 @@ try { $port.Close() } catch {}
                 self.stop_session()
                 continue
             if r['ok']:
-                return self._clean_response(r['output'], command, r['marker'])
+                return self._finish_response(r['output'], command, r['marker'])
             if r['error'] == 'serial_closed':
                 detail = r.get('detail') or self.last_error
                 if not self.quiet:
@@ -901,8 +1072,8 @@ try { $port.Close() } catch {}
                 if self.reconnect(timeout=10, announce=not self.quiet):
                     r2 = self._session_execute(command)
                     if r2 is not None and r2['ok']:
-                        return self._clean_response(r2['output'], command,
-                                                    r2['marker'])
+                        return self._finish_response(r2['output'], command,
+                                                     r2['marker'])
                 return (f"Error: 串口连接已断开（{detail}）。自动重连未成功，"
                         "请检查设备/端口后输入 reconnect")
             return f"Error: {r.get('detail') or r['error']}"
@@ -959,6 +1130,18 @@ try {{
         The device's serial echo can split the first line, so we remove any
         line containing the command, the marker, or a shell prompt.
         """
+        # Long commands can still trigger the tty line-editor redraw even
+        # when echo is disabled (the shell redraws wrapped input using
+        # "<" + backspaces). Drop that visible echo before cleaning lines.
+        if response and command:
+            probe = response[:4000]
+            if re.search(r'<\x08{3,}', probe):
+                key = command.strip()[:8]
+                if key and key in probe.replace('\x08', ''):
+                    idx = probe.rfind('\x08')
+                    end = response.find('\r\r\n', idx)
+                    if end != -1:
+                        response = response[end + 3:]
         lines = response.replace('\r', '').split('\n')
         esc = re.escape(command)
         # lenient marker match: serial fragmentation can split the marker or
@@ -1000,6 +1183,54 @@ try {{
         # trailing prompt without newline
         text = re.sub(r'\n?\S+[:/~][^\n]*[#$]\s*$', '', text)
         return text.strip()
+
+    def _extract_prompt(self, raw: str, marker: str = None):
+        """Extract the device prompt/cwd from the tail of a raw response.
+        Returns (prompt, cwd) or (None, None)."""
+        if not raw:
+            return None, None
+        segment = raw
+        if marker:
+            idx = raw.rfind(marker)
+            if idx >= 0:
+                segment = raw[idx + len(marker):]
+        # ANSI sequences can wrap the prompt on some shells
+        plain = re.sub(r'\x1b\[[0-9;?]*[ -/]*[@-~]', '', segment)
+        plain = plain.replace('\r\n', '\n').replace('\r', '\n')
+        for line in plain.split('\n'):
+            s = line.strip()
+            if not s or len(s) > 160:
+                continue
+            m = re.match(r'^(?P<prefix>(?:\d+\|)?)(?P<body>.*?)'
+                         r'(?P<sym>[#$])$', s)
+            if not m:
+                continue
+            body = m.group('body').strip()
+            if not body:
+                return s, None          # bare '#' / '$' prompt
+            # prompts look like console:/path, root@host:/path or /path;
+            # require ':' or '@' or a leading '/' to avoid output lines
+            if ':' not in body and '@' not in body and \
+                    not body.startswith('/'):
+                continue
+            cwd = None
+            cm = re.search(r':(?P<cwd>/[^\s:#$]*)', s)
+            if cm:
+                cwd = cm.group('cwd')
+            elif body.startswith('/'):
+                cwd = body.split()[0]
+            return s, cwd
+        return None, None
+
+    def _finish_response(self, raw: str, command: str,
+                         marker: str = None) -> str:
+        """Update prompt/cwd metadata, then return the cleaned output."""
+        prompt, cwd = self._extract_prompt(raw, marker)
+        if prompt:
+            self.device_prompt = prompt
+        if cwd:
+            self.device_cwd = cwd
+        return self._clean_response(raw, command, marker)
 
     def execute_batch(self, commands: List[str], per_cmd_timeout: int = 6,
                       fail_fast: bool = True) -> List[Dict]:
@@ -1060,13 +1291,183 @@ try {{
                     aborted = 'device_unresponsive'
                 continue
             consecutive_empty = 0
+            cleaned = self._finish_response(r['output'], command,
+                                            r['marker'])
             outputs.append({'command': command,
-                            'output': self._clean_response(
-                                r['output'], command, r['marker']),
-                            'ok': True, 'error': None})
+                            'output': cleaned,
+                            'ok': True, 'error': None,
+                            'prompt': self.device_prompt,
+                            'cwd': self.device_cwd})
         return outputs
 
+    # ---- interactive UX helpers -------------------------------------
+
+    @staticmethod
+    def _terminal_size():
+        try:
+            size = shutil.get_terminal_size(fallback=(80, 24))
+            rows = size.lines if size.lines >= 10 else 24
+            cols = size.columns if size.columns >= 20 else 80
+            return rows, cols
+        except Exception:
+            return 24, 80
+
+    def set_terminal_size(self, rows, cols):
+        try:
+            rows = max(10, min(int(rows), 200))
+            cols = max(20, min(int(cols), 500))
+        except (TypeError, ValueError):
+            return
+        changed = (rows != self.term_rows or cols != self.term_cols)
+        self.term_rows, self.term_cols = rows, cols
+        if (changed and self.shell_init and self.serial_state == 'connected'
+                and self._session_alive()):
+            try:
+                self._session_execute(f"stty rows {rows} cols {cols}",
+                                      timeout=3)
+            except Exception:
+                pass
+
+    def _sync_terminal_size(self, server_mode=False):
+        rows, cols = self._terminal_size()
+        if rows == self.term_rows and cols == self.term_cols:
+            return
+        if server_mode:
+            _server_request(['__WSLSERVER_RESIZE__'], timeout=5,
+                            extra={'rows': rows, 'cols': cols})
+            self.term_rows, self.term_cols = rows, cols
+        else:
+            self.set_terminal_size(rows, cols)
+
+    def _ansi_raw(self, text, code):
+        if not self.color_enabled:
+            return text
+        return f"\033[{code}m{text}\033[0m"
+
+    def _ansi_prompt(self, text, code):
+        if not self.color_enabled:
+            return text
+        # \001/\002 tell readline these bytes are zero-width
+        return f"\001\033[{code}m\002{text}\001\033[0m\002"
+
+    def _render_prompt(self, device_prompt=None):
+        prompt = device_prompt or self.device_prompt
+        if self.prompt_style == 'simple' or not prompt:
+            if self.color_enabled and self.prompt_style != 'simple':
+                return self._ansi_prompt('serial> ', '1;36')
+            return 'serial> '
+        prompt = prompt.strip()
+        if not self.color_enabled:
+            return prompt + ' '
+        out = ''
+        m = re.match(r'^(\d+\|)(.*)$', prompt)
+        if m:
+            out += self._ansi_prompt(m.group(1), '33')
+            prompt = m.group(2)
+        m = re.match(r'^(.*:)(/[^\s]*)(\s*)([#$])$', prompt)
+        if m:
+            out += m.group(1)
+            out += self._ansi_prompt(m.group(2), '1;34')
+            out += m.group(3)
+            out += self._ansi_prompt(m.group(4),
+                                     '32' if m.group(4) == '$' else '1;31')
+            return out + ' '
+        m = re.match(r'^(.*?)([#$])$', prompt)
+        if m:
+            out += m.group(1)
+            out += self._ansi_prompt(m.group(2),
+                                     '32' if m.group(2) == '$' else '1;31')
+            return out + ' '
+        return out + prompt + ' '
+
+    def _load_history(self):
+        if not READLINE:
+            return
+        try:
+            readline.read_history_file(self.history_file)
+        except Exception:
+            pass
+        try:
+            readline.set_history_length(2000)
+        except Exception:
+            pass
+
+    def _save_history(self):
+        if not READLINE:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.history_file), exist_ok=True)
+            readline.write_history_file(self.history_file)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _history_length():
+        try:
+            return readline.get_current_history_length()
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _record_history(line, before):
+        if not READLINE or not line:
+            return
+        try:
+            if readline.get_current_history_length() == before:
+                readline.add_history(line)
+        except Exception:
+            pass
+
+    def _print_history(self):
+        if not READLINE:
+            print("history is not available (readline missing)")
+            return
+        n = self._history_length()
+        for i in range(1, n + 1):
+            item = readline.get_history_item(i)
+            if item is not None:
+                print(f"{i:5d}  {item}")
+
+    def _local_action(self, line: str) -> bool:
+        s = line.strip()
+        if s == 'clear':
+            if sys.stdout.isatty():
+                print('\033[2J\033[H', end='', flush=True)
+            else:
+                print()
+            return True
+        if s == 'history':
+            self._print_history()
+            return True
+        if s == 'history -c':
+            if READLINE:
+                readline.clear_history()
+            print("history cleared")
+            return True
+        return False
+
+    def _expand_local_command(self, line: str) -> str:
+        s = line
+        if s in ('..', '...'):
+            return 'cd ' + ('..' if s == '..' else '../..')
+        for pattern, base in ((r'^ll(\s.*)?$', 'ls -l'),
+                              (r'^la(\s.*)?$', 'ls -a'),
+                              (r'^l(\s.*)?$', 'ls -CF')):
+            m = re.match(pattern, s)
+            if m:
+                return base + (m.group(1) or '')
+        return s
+
+    def _prepare_interactive_command(self, line: str) -> str:
+        s = self._expand_local_command(line)
+        # add color only for interactive, non-piped ls output
+        if (self.color_enabled and re.match(r'^ls(\s|$)', s) and
+                '--color' not in s and not re.search(r'[|<>]', s)):
+            s = 'ls --color=always' + s[2:]
+        return s
+
     _BUILTIN_CMDS = ['help', 'uboot', 'reconnect', 'status', 'quit', 'exit', 'q',
+                     'll ', 'la ', 'l ', '..', '...', 'clear', 'history ',
                      'ls ', 'ps -A', 'pwd', 'date', 'uptime', 'df -h',
                      'free', 'dmesg ', 'logcat ', 'getprop ', 'cat ',
                      'cd ', 'echo ', 'head ', 'tail ', 'grep ', 'mount']
@@ -1138,6 +1539,10 @@ try {{
                   f"（最近 {when}）")
         if st.get('connected_for') is not None:
             print(f"   已连接  : {st.get('connected_for')}s")
+        prompt = st.get('prompt') or '-'
+        print(f"   提示符  : {prompt}")
+        print(f"   终端    : {st.get('term_cols')}x{st.get('term_rows')}"
+              f"  (设备初始化: {'on' if st.get('shell_init') else 'off'})")
         print(f"   进程    : PID {st.get('pid')}, uptime {st.get('uptime')}s")
         print(f"   日志    : {st.get('log')}")
 
@@ -1186,12 +1591,19 @@ try {{
 
             readline.set_completer(server_complete)
             readline.set_completer_delims(' \t\n')
-            readline.parse_and_bind('tab: menu-complete')
-            print("⌨️  Tab completion enabled (commands + device paths)")
+            # bash-like: complete the common prefix first, list on second Tab
+            readline.parse_and_bind('tab: complete')
+            readline.parse_and_bind('set show-all-if-ambiguous on')
+            try:
+                readline.parse_and_bind('set completion-ignore-case on')
+            except Exception:
+                pass
+            print("⌨️  Tab completion enabled (bash-like)")
         else:
             print("⚠️ readline not available, completion disabled")
 
         print("-" * 55)
+        self._load_history()
 
         last_state = {'value': None}
 
@@ -1199,6 +1611,10 @@ try {{
             st = _server_status(timeout=2)
             if st is None:
                 return None
+            if st.get('prompt'):
+                self.device_prompt = st['prompt']
+            if st.get('cwd'):
+                self.device_cwd = st['cwd']
             state = st.get('state')
             if announce and state != last_state['value']:
                 if state == 'connected':
@@ -1212,71 +1628,95 @@ try {{
                 last_state['value'] = state
             return st
 
-        refresh_status()
+        st = refresh_status()
+        if st:
+            if st.get('term_rows'):
+                self.term_rows = st['term_rows']
+            if st.get('term_cols'):
+                self.term_cols = st['term_cols']
+        self._sync_terminal_size(server_mode=True)
+        last_state['value'] = None if st is None else last_state['value']
 
-        while True:
-            try:
-                refresh_status()
-                user_input = input("serial> ").strip()
+        try:
+            while True:
+                try:
+                    self._sync_terminal_size(server_mode=True)
+                    refresh_status()
+                    prompt = self._render_prompt()
+                    before = self._history_length()
+                    user_input = input(prompt).strip()
+                    self._record_history(user_input, before)
 
-                if user_input.lower() in ['quit', 'exit', 'q']:
-                    break
-                elif user_input.lower() == 'help':
-                    self._show_help()
-                elif user_input.lower() == 'uboot':
-                    self._show_uboot_help()
-                elif user_input.lower() == 'status':
-                    self._print_server_status()
-                elif user_input.lower() == 'reconnect':
-                    print("🔄 正在重连串口（最多 10 秒；失败后后台仍会继续重试）...")
-                    resp = _server_request(['__WSLSERVER_RECONNECT__'],
-                                           timeout=35)
-                    if resp and resp.get('results'):
-                        print(resp['results'][0].get('output') or '')
-                    else:
-                        print(f"❌ 无法连接服务器: "
-                              f"{_LAST_CLIENT_ERROR or '未知错误'}")
-                        if not _socket_alive():
-                            print("🔄 服务器已断开，正在自动重启...")
-                            if _ensure_server():
-                                print("✅ 服务器已重启，正在后台连接串口")
-                            else:
-                                print("❌ 服务器重启失败，请检查设备后重试")
-                    last_state['value'] = None
-                elif user_input:
-                    results = _client_request([user_input], timeout=20)
-                    if results is None:
-                        err = _LAST_CLIENT_ERROR
-                        if not _socket_alive():
-                            print("⚠️ 服务器已断开，正在自动重启...")
-                            if _ensure_server():
-                                print("✅ 服务器已重启，重试命令...")
-                                results = _client_request([user_input], timeout=20)
-                            else:
-                                print("❌ 服务器重启失败，请检查设备/端口")
-                        if results is None:
-                            print(f"❌ 请求失败: "
-                                  f"{err or _LAST_CLIENT_ERROR or '未知错误'}")
-                            last_state['value'] = None
-                            continue
-                    r = results[0] if results else None
-                    if r and r.get('ok'):
-                        out = r.get('output') or ''
-                        print(out if out.strip() else "(ok, no output)")
-                        last_state['value'] = 'connected'
-                    else:
-                        msg = ((r or {}).get('output') or
-                               _LAST_CLIENT_ERROR or '未知错误')
-                        print(msg if str(msg).startswith('❌') else f"❌ {msg}")
-                        # force a status refresh on the next prompt
+                    if user_input.lower() in ['quit', 'exit', 'q']:
+                        break
+                    if self._local_action(user_input):
+                        continue
+                    if user_input.lower() == 'help':
+                        self._show_help()
+                    elif user_input.lower() == 'uboot':
+                        self._show_uboot_help()
+                    elif user_input.lower() == 'status':
+                        self._print_server_status()
+                    elif user_input.lower() == 'reconnect':
+                        print("🔄 正在重连串口（最多 10 秒；失败后后台仍会继续重试）...")
+                        resp = _server_request(['__WSLSERVER_RECONNECT__'],
+                                               timeout=35)
+                        if resp and resp.get('results'):
+                            print(resp['results'][0].get('output') or '')
+                        else:
+                            print(f"❌ 无法连接服务器: "
+                                  f"{_LAST_CLIENT_ERROR or '未知错误'}")
+                            if not _socket_alive():
+                                print("🔄 服务器已断开，正在自动重启...")
+                                if _ensure_server():
+                                    print("✅ 服务器已重启，正在后台连接串口")
+                                else:
+                                    print("❌ 服务器重启失败，请检查设备后重试")
                         last_state['value'] = None
-                # empty input: just continue
-            except KeyboardInterrupt:
-                print("\n👋 Goodbye!")
-                break
-            except EOFError:
-                print("\n👋 Goodbye!")
-                break
+                    elif user_input:
+                        cmd = self._prepare_interactive_command(user_input)
+                        results = _client_request([cmd], timeout=20,
+                                                  interruptible=True)
+                        if results is None:
+                            err = _LAST_CLIENT_ERROR
+                            if not _socket_alive():
+                                print("⚠️ 服务器已断开，正在自动重启...")
+                                if _ensure_server():
+                                    print("✅ 服务器已重启，重试命令...")
+                                    results = _client_request(
+                                        [cmd], timeout=20, interruptible=True)
+                                else:
+                                    print("❌ 服务器重启失败，请检查设备/端口")
+                            if results is None:
+                                print(f"❌ 请求失败: "
+                                      f"{err or _LAST_CLIENT_ERROR or '未知错误'}")
+                                last_state['value'] = None
+                                continue
+                        r = results[0] if results else None
+                        if r and r.get('prompt'):
+                            self.device_prompt = r['prompt']
+                        if r and r.get('cwd'):
+                            self.device_cwd = r['cwd']
+                        if r and r.get('ok'):
+                            out = r.get('output') or ''
+                            print(out if out.strip() else "(ok, no output)")
+                            last_state['value'] = 'connected'
+                        else:
+                            msg = ((r or {}).get('output') or
+                                   _LAST_CLIENT_ERROR or '未知错误')
+                            print(msg if str(msg).startswith('❌')
+                                  else f"❌ {msg}")
+                            last_state['value'] = None
+                    # empty input: just continue
+                except KeyboardInterrupt:
+                    # prompt-level Ctrl-C: cancel the line, never exit the tool
+                    print()
+                    continue
+                except EOFError:
+                    print("\n👋 Goodbye!")
+                    break
+        finally:
+            self._save_history()
 
     def _interactive_local(self):
         """Interactive mode with a locally owned resident serial session."""
@@ -1287,8 +1727,13 @@ try {{
         if READLINE:
             readline.set_completer(self._complete)
             readline.set_completer_delims(' \t\n')
-            readline.parse_and_bind('tab: menu-complete')
-            print("⌨️  Tab completion enabled (commands + device paths)")
+            readline.parse_and_bind('tab: complete')
+            readline.parse_and_bind('set show-all-if-ambiguous on')
+            try:
+                readline.parse_and_bind('set completion-ignore-case on')
+            except Exception:
+                pass
+            print("⌨️  Tab completion enabled (bash-like)")
         else:
             print("⚠️ readline not available, completion disabled")
 
@@ -1296,42 +1741,54 @@ try {{
         print("Type 'quit' to exit, 'help' for commands, 'uboot' for U-Boot commands")
         print("Commands: status (连接状态), reconnect (重新打开串口)")
         print("-" * 55)
+        self._load_history()
+        self._sync_terminal_size(server_mode=False)
 
-        while True:
-            try:
-                user_input = input(f"{self.port}> ").strip()
+        try:
+            while True:
+                try:
+                    self._sync_terminal_size(server_mode=False)
+                    prompt = self._render_prompt()
+                    before = self._history_length()
+                    user_input = input(prompt).strip()
+                    self._record_history(user_input, before)
 
-                if user_input.lower() in ['quit', 'exit', 'q']:
+                    if user_input.lower() in ['quit', 'exit', 'q']:
+                        break
+                    if self._local_action(user_input):
+                        continue
+                    if user_input.lower() == 'help':
+                        self._show_help()
+                    elif user_input.lower() == 'uboot':
+                        self._show_uboot_help()
+                    elif user_input.lower() == 'status':
+                        print(f"🔌 串口: {self.port} @ {self.baudrate}")
+                        print(f"   状态: {self.serial_state}")
+                        if self.last_error:
+                            print(f"   最后错误: {self.last_error}")
+                        print(f"   重连次数: {self.reconnect_attempts}")
+                    elif user_input.lower() == 'reconnect':
+                        self.reconnect(timeout=30, announce=True)
+                    elif user_input:
+                        cmd = self._prepare_interactive_command(user_input)
+                        result = self.execute_command(cmd)
+                        if result is None:
+                            print("⚠️ 无响应 —— 设备 shell 未应答；"
+                                  "重启板子或输入 reconnect")
+                        elif str(result).startswith('Error'):
+                            print(f"❌ {result}")
+                        elif str(result).strip():
+                            print(result)
+                        else:
+                            print("(ok, no output)")
+                except KeyboardInterrupt:
+                    print()
+                    continue
+                except EOFError:
+                    print("\n👋 Goodbye!")
                     break
-                elif user_input.lower() == 'help':
-                    self._show_help()
-                elif user_input.lower() == 'uboot':
-                    self._show_uboot_help()
-                elif user_input.lower() == 'status':
-                    print(f"🔌 串口: {self.port} @ {self.baudrate}")
-                    print(f"   状态: {self.serial_state}")
-                    if self.last_error:
-                        print(f"   最后错误: {self.last_error}")
-                    print(f"   重连次数: {self.reconnect_attempts}")
-                elif user_input.lower() == 'reconnect':
-                    self.reconnect(timeout=30, announce=True)
-                elif user_input:
-                    result = self.execute_command(user_input)
-                    if result is None:
-                        print("⚠️ 无响应 —— 设备 shell 未应答；"
-                              "重启板子或输入 reconnect")
-                    elif str(result).startswith('Error'):
-                        print(f"❌ {result}")
-                    elif str(result).strip():
-                        print(result)
-                    else:
-                        print("(ok, no output)")
-            except KeyboardInterrupt:
-                print("\n👋 Goodbye!")
-                break
-            except EOFError:
-                print("\n👋 Goodbye!")
-                break
+        finally:
+            self._save_history()
 
     def _show_help(self):
         """Show common commands"""
@@ -1354,6 +1811,10 @@ try {{
   Session:
   status                       # 查看串口连接状态/自动重连进度
   reconnect                    # 立即重新打开串口（设备重启/换口后）
+  ll / la / l                  # ls -l / ls -a / ls -CF（本地快捷命令）
+  .. / ...                     # cd .. / cd ../..
+  clear / history              # 本地清屏 / 查看历史
+  Ctrl-C                       # 提示符下取消输入；命令执行中中断设备命令
   quit                         # 退出 (Ctrl-D 也可以)
 
   Type 'uboot' for U-Boot commands
@@ -1671,7 +2132,8 @@ def _state_text(state: str) -> str:
             'disconnected': '未连接'}.get(state or '', state or '未知')
 
 
-def _server_request(commands, timeout: float = 60.0, extra: dict = None):
+def _server_request(commands, timeout: float = 60.0, extra: dict = None,
+                    interruptible: bool = False):
     """One JSON-line request to the server. Returns the decoded response dict
     (which always carries a 'status' snapshot) or None on failure.
     Sets the global _LAST_CLIENT_ERROR with a human-readable reason."""
@@ -1684,7 +2146,9 @@ def _server_request(commands, timeout: float = 60.0, extra: dict = None):
         # `timeout` per command plus reconnect time
         control = commands in (['__WSLSERVER_STATUS__'],
                                ['__WSLSERVER_STOP__'],
-                               ['__WSLSERVER_RECONNECT__'])
+                               ['__WSLSERVER_RECONNECT__'],
+                               ['__WSLSERVER_RESIZE__'],
+                               ['__WSLSERVER_INTERRUPT__'])
         total = (timeout + 6) if control else \
             (timeout * max(1, len(commands)) + 20)
         sock.settimeout(total)
@@ -1695,7 +2159,16 @@ def _server_request(commands, timeout: float = 60.0, extra: dict = None):
         sock.sendall((json.dumps(payload) + '\n').encode('utf-8'))
         buf = b''
         while b'\n' not in buf:
-            chunk = sock.recv(65536)
+            try:
+                chunk = sock.recv(65536)
+            except KeyboardInterrupt:
+                if not interruptible:
+                    raise
+                if _send_interrupt_request():
+                    print("\n⏹ 已发送 Ctrl-C，等待设备返回...", flush=True)
+                else:
+                    print("\n⚠️ 中断请求发送失败（服务器可能已断开）", flush=True)
+                continue
             if not chunk:
                 break
             buf += chunk
@@ -1725,10 +2198,22 @@ def _server_request(commands, timeout: float = 60.0, extra: dict = None):
                 pass
 
 
-def _client_request(commands, timeout=60.0):
+def _send_interrupt_request() -> bool:
+    """Send a Ctrl-C control request without disturbing caller error state."""
+    global _LAST_CLIENT_ERROR
+    saved = _LAST_CLIENT_ERROR
+    resp = _server_request(['__WSLSERVER_INTERRUPT__'], timeout=3)
+    ok = bool(resp and resp.get('results') and
+              resp['results'][0].get('ok'))
+    _LAST_CLIENT_ERROR = saved
+    return ok
+
+
+def _client_request(commands, timeout=60.0, interruptible=False):
     """Send commands to the server. Returns list of {command, output, ok}
     dicts, or None if server unreachable."""
-    resp = _server_request(commands, timeout=timeout)
+    resp = _server_request(commands, timeout=timeout,
+                           interruptible=interruptible)
     if resp is None:
         return None
     results = resp.get('results')
@@ -1924,6 +2409,11 @@ def run_server():
                 'connected_for': (round(time.time() - tool.connected_at, 1)
                                   if tool.connected_at and
                                   tool.serial_state == 'connected' else None),
+                'shell_init': tool.shell_init,
+                'term_rows': tool.term_rows,
+                'term_cols': tool.term_cols,
+                'prompt': tool.device_prompt,
+                'cwd': tool.device_cwd,
                 'uptime': round(time.time() - started_at, 1),
                 'socket': SOCKET_PATH,
                 'log': _server_log_path(),
@@ -2071,6 +2561,29 @@ def run_server():
                             'status': status})
                 return
 
+            if commands == ['__WSLSERVER_RESIZE__']:
+                rows = req.get('rows')
+                cols = req.get('cols')
+                with serial_lock:
+                    tool.set_terminal_size(rows, cols)
+                write_status()
+                send(conn, {'results': [{'command': '__WSLSERVER_RESIZE__',
+                                         'ok': True, 'output': ''}],
+                            'status': status_snapshot()})
+                return
+
+            if commands == ['__WSLSERVER_INTERRUPT__']:
+                # deliberately does NOT take serial_lock: the command handler
+                # is holding it while waiting for the device response
+                log("interrupt requested")
+                ok = tool.send_interrupt()
+                send(conn, {'results': [{'command': '__WSLSERVER_INTERRUPT__',
+                                         'ok': ok,
+                                         'output': '已发送 Ctrl-C' if ok
+                                                   else '会话不可用'}],
+                            'status': status_snapshot()})
+                return
+
             if commands == ['__WSLSERVER_RECONNECT__']:
                 log("manual reconnect requested")
                 with serial_lock:
@@ -2206,6 +2719,12 @@ Configuration:
     parser.add_argument('--server', action='store_true', help='Run the serial server in the FOREGROUND (debugging)')
     parser.add_argument('--server-start', action='store_true', help='Start the serial server as a background daemon (returns once ready)')
     parser.add_argument('--no-server', action='store_true', help='Do not use/connect the server; run inline (legacy mode)')
+    parser.add_argument('--no-shell-init', action='store_true',
+                        help='Do not initialise the device shell (tty size, echo, aliases)')
+    parser.add_argument('--simple-prompt', action='store_true',
+                        help='Keep the plain "serial>" prompt')
+    parser.add_argument('--no-color', action='store_true',
+                        help='Disable ANSI colors in interactive mode')
     parser.add_argument('--server-status', action='store_true', help='Check whether the serial server is running')
     parser.add_argument('--server-health', action='store_true', help='Comprehensive health check: socket, response, port status')
     parser.add_argument('--server-stop', action='store_true', help='Stop the running serial server')
@@ -2213,6 +2732,10 @@ Configuration:
     parser.add_argument('--config', help='Custom config file path (default: ~/.wsl-serial/config.ini)')
 
     args = parser.parse_args()
+
+    # the spawned server inherits this; an already-running server ignores it
+    if args.no_shell_init:
+        os.environ['WSL_SERIAL_SHELL_INIT'] = '0'
 
     # JSON mode implies quiet mode (suppress all banners)
     if args.json:
@@ -2227,6 +2750,17 @@ Configuration:
     # Create tool instance
     tool = WSLSerial(args.config)
     tool.quiet = args.quiet
+    if args.no_shell_init:
+        tool.shell_init = False
+    if args.simple_prompt:
+        tool.prompt_style = 'simple'
+    mode = (tool.color_mode or 'auto').lower()
+    if args.no_color or mode == 'never' or os.environ.get('NO_COLOR') is not None:
+        tool.color_enabled = False
+    elif mode == 'always':
+        tool.color_enabled = True
+    else:
+        tool.color_enabled = sys.stdout.isatty()
 
     try:
         # ---- server lifecycle commands ----
@@ -2280,6 +2814,10 @@ Configuration:
                 print(f"  last error: {st.get('last_error')}")
             if st.get('reconnect_attempts'):
                 print(f"  reconnect attempts: {st.get('reconnect_attempts')}")
+            print(f"  shell-init: {'on' if st.get('shell_init') else 'off'}, "
+                  f"term: {st.get('term_cols')}x{st.get('term_rows')}")
+            if st.get('prompt'):
+                print(f"  prompt: {st.get('prompt')}")
             if st.get('reconnects_total'):
                 last = st.get('last_reconnect_at')
                 when = (time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(last))
@@ -2309,6 +2847,10 @@ Configuration:
                 print(f"✅ Server: PID {st.get('pid')}, "
                       f"uptime {st.get('uptime')}s")
                 print(f"🔌 Serial: {st.get('port')} @ {st.get('baud')}")
+                print(f"   Shell init: {'on' if st.get('shell_init') else 'off'}"
+                      f", term: {st.get('term_cols')}x{st.get('term_rows')}")
+                if st.get('prompt'):
+                    print(f"   Prompt: {st.get('prompt')}")
                 state = st.get('state')
                 if state == 'connected':
                     print(f"✅ Serial connection: connected"
@@ -2444,6 +2986,9 @@ Configuration:
                             use_server = False
                     else:
                         info(f"📡 Using existing server (socket: {SOCKET_PATH})")
+                        if args.no_shell_init:
+                            print("⚠️ 已有服务器在运行；--no-shell-init 需要先 "
+                                  "wsl-serial --server-stop 再启动才生效")
                 else:
                     info("🚀 Starting serial server...")
                     if not _spawn_server():
